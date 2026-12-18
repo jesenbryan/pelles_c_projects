@@ -33,6 +33,10 @@
 #define ID_ABOUT             22
 #define ID_DEBUG_LOG_MENU    23   // View > Debug Log -- prints the current mode's debug info
 #define ID_SMOOTH_STROKES    24   // Environment panel: "Smooth strokes" checkbox
+#define ID_SPUR_PRUNING      25   // Environment panel: "Spur pruning" checkbox (live demo)
+#define ID_SAVE_TEST_START   26   // Simulation: save robot + environment as a repeatable test start
+#define ID_LOAD_TEST_START   27   // Simulation: load one again
+#define ID_TOGGLE_SMOOTH_MOTION 28 // View > Smooth Motion (Simulation, display only)
 
 // Author credit -- shown in Help > About RoboBuilder.
 #define APP_AUTHOR_NAME L"Jesen Bryan"
@@ -64,22 +68,7 @@ extern BOOL simPhysicsLogEnabled;
 extern BOOL simFpsLogEnabled;
 
 #include <stdio.h>
-
-// SIM_LOG_TO_FILE (diagnostics, added 24.11. for the settle-smoothing work):
-// 1 = every SIM_LOG line is ALSO appended to sim_log.txt in the working
-// directory (the project folder), truncated once per app start, so a long
-// [SETTLE]/[FRAME] run can be read back in full instead of from the console
-// window. 0 = SIM_LOG is exactly the old printf-only macro.
-#ifndef SIM_LOG_TO_FILE
-#define SIM_LOG_TO_FILE 0
-#endif
-
-#if SIM_LOG_TO_FILE
-void simLogTee(const char* fmt, ...); // debug.c -- printf + append to sim_log.txt
-#define SIM_LOG(...)     do { if (appMode == APP_MODE_SIMULATION && simPhysicsLogEnabled) simLogTee(__VA_ARGS__); } while (0)
-#else
 #define SIM_LOG(...)     do { if (appMode == APP_MODE_SIMULATION && simPhysicsLogEnabled) printf(__VA_ARGS__); } while (0)
-#endif
 #define SIM_FPS_LOG(...) do { if (appMode == APP_MODE_SIMULATION && simFpsLogEnabled) printf(__VA_ARGS__); } while (0)
 
 // Sub-mode of APP_MODE_DESIGN, picked from the "Design Mode" submenu
@@ -133,6 +122,10 @@ void ClearCanvasWithUndo(void);
 // Freehand stroke smoothing on mouse release, toggled by the Environment
 // panel's "Smooth strokes" checkbox (canvas.c, smoothLastStroke). On by default.
 extern BOOL gStrokeSmoothing;
+
+// Spur pruning after thinning (pipeline.c), toggled by the Environment
+// panel's "Spur pruning" checkbox; re-traces live. On by default.
+extern BOOL gSpurPruning;
 
 // Global state shared across modules
 extern HWND hWndGL;

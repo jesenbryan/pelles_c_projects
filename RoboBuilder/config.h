@@ -629,6 +629,19 @@
 // distance downward in one jump instead of visibly falling through it.
 #define SIMULATION_AUTO_GRAVITY_MAX_DT_MS 100
 
+// Auto Gravity always advances in steps of exactly this many milliseconds
+// (see advanceAutoGravity), so a run repeated from the same start comes out
+// the same. 15 rather than 16 because the Windows timer tick is ~15.6 ms:
+// every timer message then has at least one full step to do.
+#define SIMULATION_AUTO_GRAVITY_STEP_MS 15
+
+// View > Smooth Motion (canvas.c motionBegin, display only): how far, in
+// seconds, the drawn robot follows behind the simulation while it settles.
+// Larger = smoother but later. The HOLD value is used while Q/E is held, so
+// the robot still answers the key right away.
+#define SIMULATION_SMOOTH_MOTION_S      0.12
+#define SIMULATION_SMOOTH_MOTION_HOLD_S 0.05
+
 // Bottom-left "AUTO GRAVITY ON"/"AUTO GRAVITY OFF" HUD toast (canvas.c's
 // canvasRenderFrame), shown for a brief hold at full opacity then faded
 // out, every time Shift+G toggles auto gravity. Both durations are in
@@ -1165,29 +1178,6 @@
 // Rocky lying on knee + foot stops swinging its rectangle a few pixels above
 // the floor. Pure logging, changes no behaviour. Set to 0 to compile it out.
 #define SIMULATION_BODYSWING_DIAG 1
-
-// Simulation diagnostics (24.11.): one [FRAME] line per gravity tick with
-// the settle solver's pose and probe step sizes (needs View > Simulation
-// Log). Pure logging, changes no behaviour. Set to 0 to compile it out.
-#define SIMULATION_SETTLE_FRAME_DIAG 0
-
-// Simulation: display-only smoothing of the settle motion (24.11.) -- see
-// canvas.c settleDisplayBegin. The settle SOLVER (advanceRockySettle) is
-// unchanged; only the drawn pose follows it at a capped angular speed with
-// eased start/stop, so the uneven per-tick jumps and small back-and-forth of
-// the step search aren't visible. The final drawn rest pose is exactly the
-// solver's. 1 = on, 0 = draw the solver pose directly (old behaviour).
-#define SIMULATION_SETTLE_DISPLAY_SMOOTH 1
-// Max drawn angular speed (deg per real second) and acceleration/braking
-// (deg/s^2) for the body angle and each settle joint (Rocky knee, Semni
-// knee + hip). Not scaled by Slow Motion: the settle itself advances once
-// per gravity tick, independent of Slow Motion.
-#define SIMULATION_SETTLE_DISPLAY_MAX_DEG_PER_S   30.0f
-#define SIMULATION_SETTLE_DISPLAY_ACCEL_DEG_PER_S2 90.0f
-// Low-pass time constant (s) applied to the solver pose before the tracker
-// above follows it -- evens out the per-tick unevenness of the step search
-// (fast-forward batches, small reversals). 0 = no low-pass.
-#define SIMULATION_SETTLE_DISPLAY_LAG_S 0.15f
 
 // Simulation mode: plain Left/Right (no Shift) rotates the WHOLE robot
 // (Semni.angle) -- see canvas.c's WM_KEYDOWN. Same value (and Left =

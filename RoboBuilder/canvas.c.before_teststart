@@ -702,7 +702,8 @@ static float dragRobotLastWX = 0.0f, dragRobotLastWY = 0.0f;
 // messages, so the dwell check itself has to live in WM_TIMER, which is
 // what actually notices time passing.
 #define SHIFT_HOLD_SNAP_MS       700    // how long to hold still before it snaps
-#define SHIFT_HOLD_TOLERANCE_DEG 5.0f   // how close to 0/45/90/135 deg counts as "close enough"
+#define SHIFT_HOLD_TOLERANCE_DEG 5.0f   // how close to a multiple of 30 or 45 deg counts as "close enough"
+#define SHIFT_HOLD_FINE_STEP_DEG 1.0f   // not near one of those: snap to the nearest multiple of this instead
 #define SHIFT_HOLD_JITTER_PX     3      // cursor motion below this still counts as "holding still"
 
 static BOOL  shiftHoldActive       = FALSE; // TRUE while a shift-line drag is in progress
@@ -8143,7 +8144,8 @@ static void updateDrawingPoint(HWND hWnd, int mx, int my, BOOL shiftHeld, BOOL c
     // the axis-lock in most drawing tools.
     //
     // Holding the cursor still (no Ctrl needed) for SHIFT_HOLD_SNAP_MS near
-    // one of those same angles snaps it too -- see the dwell check in
+    // a multiple of 30 or 45 degrees snaps it too, and at any other angle snaps
+    // it to the nearest whole degree -- see the dwell check in
     // WM_TIMER, since a stationary cursor generates no WM_MOUSEMOVE
     // messages for that check to run inside. This function only tracks raw
     // cursor state and applies the lock once WM_TIMER has set
@@ -8625,9 +8627,10 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         // NEW: shift-line dwell-to-snap. If the cursor has been basically
         // stationary for SHIFT_HOLD_SNAP_MS while drawing a Shift-line, and
-        // its raw angle from the line's start point is close to horizontal,
-        // vertical, or a 45/135-degree diagonal, lock the line to that exact
-        // angle. Has to live here (not WM_MOUSEMOVE) because a genuinely
+        // its raw angle from the line's start point is close to a multiple
+        // of 30 or 45 degrees (0/30/45/60/90/...), lock the line to that exact
+        // angle; at any other angle, lock it to the nearest whole degree, so
+        // 60.1 or 59.9 becomes exactly 60. Has to live here (not WM_MOUSEMOVE) because a genuinely
         // still cursor produces no WM_MOUSEMOVE messages at all - this timer
         // tick, which already runs every 16ms for the UI hot-zone check
         // below, is what actually notices the elapsed time.
@@ -8654,14 +8657,19 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 if (len > 1e-4f)
                 {
                     float deg = atan2f(relY, relX) * (180.0f / 3.14159265f);
+                    // Preferred angles: multiples of 30 and of 45 (0, 30,
+                    // 45, 60, 90, 120, 135, 150, 180) -- whichever is closer.
+                    float nearest30 = roundf(deg / 30.0f) * 30.0f;
                     float nearest45 = roundf(deg / 45.0f) * 45.0f;
-                    float diff = fabsf(deg - nearest45);
+                    float nearest = (fabsf(deg - nearest30) < fabsf(deg - nearest45)) ? nearest30 : nearest45;
+                    float diff = fabsf(deg - nearest);
 
-                    if (diff <= SHIFT_HOLD_TOLERANCE_DEG)
-                    {
-                        shiftHoldSnapped      = TRUE;
-                        shiftHoldSnapAngleRad = nearest45 * (3.14159265f / 180.0f);
-                    }
+                    float snapDeg = (diff <= SHIFT_HOLD_TOLERANCE_DEG)
+                        ? nearest
+                        : roundf(deg / SHIFT_HOLD_FINE_STEP_DEG) * SHIFT_HOLD_FINE_STEP_DEG;
+
+                    shiftHoldSnapped      = TRUE;
+                    shiftHoldSnapAngleRad = snapDeg * (3.14159265f / 180.0f);
                 }
             }
 

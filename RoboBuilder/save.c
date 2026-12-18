@@ -5,8 +5,10 @@
 #include <string.h>
 #include <wchar.h>
 #include <math.h>
+#include <stddef.h>   // offsetof
 
 #include "save.h"
+#include "ui_state.h"  // canvas/points/strokes, for the test start
 #include "renderer.h"
 #include "config.h"    // For MIN_SHIN_ARC_R/MAX_SHIN_ARC_R/MAX_SHIN_ARC2_CONCAVE_R/MAX_SEMNI_THIGH_ARC_R/MIN_THIGH_ARC_R/ROCKY_EXPORT_SCALE, used by saveRockyAsRobArm/saveSemniAsRobLeg/saveStiloAsRobLeg below
 
@@ -1308,5 +1310,215 @@ int saveStiloAsRobLeg(AppState* app)
     GetCurrentDirectoryA(MAX_PATH, path);
     printf("Saved Stilo body/legs as Rob.txt + Leg1.txt + Leg2.txt in: %s\\StiloExport\n", path);
 
+    return 1;
+}
+
+// ---- Test start (see save.h) ----
+
+typedef struct { const char* key; size_t offset; } PoseField;
+
+#define SF(m) { #m, offsetof(Semni, m) }
+static const PoseField kSemniFields[] = {
+    SF(headX), SF(buttX), SF(y), SF(headRadius), SF(buttRadius), SF(seamArc1Angle), SF(seamArc2Angle),
+    SF(innerCircle.x), SF(innerCircle.y), SF(innerRadius), SF(kneeCircle.x), SF(kneeCircle.y), SF(kneeRadius),
+    SF(thighArc1Angle), SF(thighArc2Angle), SF(footCircle.x), SF(footCircle.y), SF(footRadius),
+    SF(shinArc1Angle), SF(shinArc2Angle), SF(angle), SF(hipAngle), SF(kneeAngle),
+    SF(bodyWeight), SF(legWeight), SF(actualWeight),
+};
+#define RF(m) { #m, offsetof(Rocky, m) }
+static const PoseField kRockyFields[] = {
+    RF(bodyX), RF(bodyY), RF(bodyHalfWidth), RF(bodyHalfHeight), RF(kneeCircle.x), RF(kneeCircle.y), RF(kneeRadius),
+    RF(footCircle.x), RF(footCircle.y), RF(footRadius), RF(shinArc1Angle), RF(shinArc2Angle),
+    RF(angle), RF(kneeAngle), RF(bodyWeight), RF(legWeight), RF(actualWeight),
+};
+#define TF(m) { #m, offsetof(Stilo, m) }
+static const PoseField kStiloFields[] = {
+    TF(headX), TF(buttX), TF(y), TF(headRadius), TF(buttRadius), TF(seamArc1Angle), TF(seamArc2Angle), TF(angle),
+    TF(hip1Circle.x), TF(hip1Circle.y), TF(hip1Radius), TF(hip1Angle), TF(feet1Circle.x), TF(feet1Circle.y), TF(feet1Radius),
+    TF(thigh1Arc1Angle), TF(thigh1Arc2Angle),
+    TF(hip2Circle.x), TF(hip2Circle.y), TF(hip2Radius), TF(hip2Angle), TF(feet2Circle.x), TF(feet2Circle.y), TF(feet2Radius),
+    TF(thigh2Arc1Angle), TF(thigh2Arc2Angle), TF(bodyWeight), TF(legWeight), TF(actualWeight),
+};
+
+// The active kind's struct inside "scene", and its field table.
+static char* poseFieldTable(RobotScene* scene, RobotKind kind, const PoseField** table, int* count)
+{
+    switch (kind)
+    {
+        case ROBOT_KIND_ROCKY:
+            *table = kRockyFields; *count = sizeof(kRockyFields) / sizeof(kRockyFields[0]);
+            return (char*)&scene->rocky;
+        case ROBOT_KIND_STILO:
+            *table = kStiloFields; *count = sizeof(kStiloFields) / sizeof(kStiloFields[0]);
+            return (char*)&scene->stilo;
+        case ROBOT_KIND_SEMNI:
+        default:
+            *table = kSemniFields; *count = sizeof(kSemniFields) / sizeof(kSemniFields[0]);
+            return (char*)&scene->robot;
+    }
+}
+
+static int allocTestStartStrokes(TestStart* t, int strokes, int pointFloats)
+{
+    t->strokeCount = strokes;
+    t->pointCount  = pointFloats;
+    t->strokeStart = (int*)malloc(sizeof(int) * (size_t)(strokes + 1));
+    t->strokeWidth = (float*)malloc(sizeof(float) * (size_t)(strokes + 1));
+    t->strokeCol   = (COLORREF*)malloc(sizeof(COLORREF) * (size_t)(strokes + 1));
+    t->strokeLay   = (int*)malloc(sizeof(int) * (size_t)(strokes + 1));
+    t->pts         = (float*)malloc(sizeof(float) * (size_t)(pointFloats + 2));
+    if (t->strokeStart && t->strokeWidth && t->strokeCol && t->strokeLay && t->pts)
+        return 1;
+    freeTestStart(t);
+    return 0;
+}
+
+void freeTestStart(TestStart* t)
+{
+    free(t->strokeStart); free(t->strokeWidth); free(t->strokeCol); free(t->strokeLay); free(t->pts);
+    t->strokeStart = NULL; t->strokeWidth = NULL; t->strokeCol = NULL; t->strokeLay = NULL; t->pts = NULL;
+    t->strokeCount = 0;
+    t->pointCount = 0;
+}
+
+int copyEnvironmentToTestStart(TestStart* t)
+{
+    if (!allocTestStartStrokes(t, canvas.strokeCount, canvas.pointCount))
+        return 0;
+    for (int s = 0; s < canvas.strokeCount; s++)
+    {
+        t->strokeStart[s] = strokeStarts[s];
+        t->strokeWidth[s] = strokeThickness[s];
+        t->strokeCol[s]   = strokeColor[s];
+        t->strokeLay[s]   = (int)strokeLayer[s];
+    }
+    memcpy(t->pts, points, sizeof(float) * (size_t)canvas.pointCount);
+    return 1;
+}
+
+int saveTestStart(const char* filename, const TestStart* t)
+{
+    FILE* f = fopen(filename, "w");
+    if (!f) return 0;
+
+    TestStart* src = (TestStart*)t;   // poseFieldTable hands out a non-const pointer; only read here
+    const PoseField* table;
+    int count;
+    const char* base = poseFieldTable(&src->scene, t->kind, &table, &count);
+
+    fprintf(f, "ROBOBUILDER_TEST_START=1\n");
+    fprintf(f, "robot=%d\n", (int)t->kind);   // 0 Semni, 1 Rocky, 2 Stilo
+    fprintf(f, "robotScale=%.9g\n", t->robotScale);
+    fprintf(f, "arcLineBias=%.9g\n", t->arcLineBias);
+    fprintf(f, "spurPruning=%d\n", t->spurPruning ? 1 : 0);
+    fprintf(f, "slowMotion=%d\n", t->slowMotion ? 1 : 0);
+    fprintf(f, "window=%d %d\n", t->windowWidth, t->windowHeight);
+    if (t->kind == ROBOT_KIND_ROCKY)
+    {
+        fprintf(f, "legHidden=%d\n", t->scene.rocky.legHidden ? 1 : 0);
+        fprintf(f, "bodyHidden=%d\n", t->scene.rocky.bodyHidden ? 1 : 0);
+    }
+    for (int i = 0; i < count; i++)
+        fprintf(f, "%s=%.9g\n", table[i].key, *(const float*)(base + table[i].offset));
+
+    // Environment: raw strokes, then their points (x y per line)
+    fprintf(f, "strokes=%d\n", t->strokeCount);
+    for (int s = 0; s < t->strokeCount; s++)
+        fprintf(f, "%d %.9g %lu %d\n", t->strokeStart[s], t->strokeWidth[s],
+                (unsigned long)t->strokeCol[s], t->strokeLay[s]);
+    fprintf(f, "points=%d\n", t->pointCount);
+    for (int i = 0; i + 1 < t->pointCount; i += 2)
+        fprintf(f, "%.9g %.9g\n", t->pts[i], t->pts[i + 1]);
+    fprintf(f, "END\n");
+
+    int ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
+
+int loadTestStart(const char* filename, TestStart* t)
+{
+    t->strokeStart = NULL; t->strokeWidth = NULL; t->strokeCol = NULL; t->strokeLay = NULL; t->pts = NULL;
+    t->strokeCount = 0;
+    t->pointCount = 0;
+    t->robotScale = 1.0f;
+    t->arcLineBias = 0.5f;
+    t->spurPruning = TRUE;
+    t->slowMotion = TRUE;
+    t->windowWidth = 0;
+    t->windowHeight = 0;
+
+    FILE* f = fopen(filename, "r");
+    if (!f) return 0;
+
+    char line[160], key[64], text[96];
+    int version = 0, kind = -1, strokes = -1;
+
+    if (!fgets(line, sizeof(line), f) || sscanf(line, "ROBOBUILDER_TEST_START=%d", &version) != 1 || version != 1
+        || !fgets(line, sizeof(line), f) || sscanf(line, "robot=%d", &kind) != 1
+        || kind < 0 || kind >= ROBOT_KIND_COUNT)
+    {
+        fclose(f);
+        return 0;
+    }
+    t->kind = (RobotKind)kind;
+
+    const PoseField* table;
+    int count;
+    char* base = poseFieldTable(&t->scene, t->kind, &table, &count);
+
+    while (strokes < 0 && fgets(line, sizeof(line), f))
+    {
+        if (sscanf(line, "%63[^=]=%95[^\n]", key, text) != 2) continue;
+        float value = (float)strtod(text, NULL);
+
+        if      (strcmp(key, "strokes") == 0)     strokes = atoi(text);
+        else if (strcmp(key, "robotScale") == 0)  t->robotScale = value;
+        else if (strcmp(key, "arcLineBias") == 0) t->arcLineBias = value;
+        else if (strcmp(key, "spurPruning") == 0) t->spurPruning = (atoi(text) != 0);
+        else if (strcmp(key, "slowMotion") == 0)  t->slowMotion = (atoi(text) != 0);
+        else if (strcmp(key, "window") == 0)      sscanf(text, "%d %d", &t->windowWidth, &t->windowHeight);
+        else if (strcmp(key, "legHidden") == 0)   t->scene.rocky.legHidden = (atoi(text) != 0);
+        else if (strcmp(key, "bodyHidden") == 0)  t->scene.rocky.bodyHidden = (atoi(text) != 0);
+        else
+            for (int i = 0; i < count; i++)
+                if (strcmp(key, table[i].key) == 0)
+                    *(float*)(base + table[i].offset) = value;
+    }
+
+    int ok = (strokes >= 0 && strokes <= MAX_STROKES && allocTestStartStrokes(t, strokes, MAX_POINTS));
+    for (int s = 0; ok && s < strokes; s++)
+    {
+        double w;
+        unsigned long col;
+        if (fscanf(f, "%d %lf %lu %d", &t->strokeStart[s], &w, &col, &t->strokeLay[s]) != 4) { ok = 0; break; }
+        t->strokeWidth[s] = (float)w;
+        t->strokeCol[s] = (COLORREF)col;
+    }
+    int pointFloats = 0;
+    if (ok && (fscanf(f, " points=%d", &pointFloats) != 1 || pointFloats < 0 || pointFloats > MAX_POINTS)) ok = 0;
+    for (int i = 0; ok && i + 1 < pointFloats; i += 2)
+    {
+        double x, y;
+        if (fscanf(f, "%lf %lf", &x, &y) != 2) { ok = 0; break; }
+        t->pts[i] = (float)x;
+        t->pts[i + 1] = (float)y;
+    }
+    // A stroke must start inside the point list, or tracing would read past it
+    for (int s = 0; ok && s < strokes; s++)
+        if (t->strokeStart[s] < 0 || t->strokeStart[s] >= pointFloats
+            || (s > 0 && t->strokeStart[s] < t->strokeStart[s - 1])) ok = 0;
+    if (ok && (fscanf(f, " %15s", key) != 1 || strcmp(key, "END") != 0)) ok = 0;   // cut-off file
+    if (ok && !(t->robotScale > 0.0f)) ok = 0;
+
+    fclose(f);
+    if (!ok) { freeTestStart(t); return 0; }
+    t->pointCount = pointFloats;
+
+    // the arc angles just came from the file: they are the new intent
+    if (t->kind == ROBOT_KIND_ROCKY)      CLEAR_ROCKY_ARC_INTENTS(&t->scene.rocky);
+    else if (t->kind == ROBOT_KIND_STILO) CLEAR_STILO_ARC_INTENTS(&t->scene.stilo);
+    else                                  CLEAR_SEMNI_ARC_INTENTS(&t->scene.robot);
+    t->scene.activeKind = t->kind;
     return 1;
 }

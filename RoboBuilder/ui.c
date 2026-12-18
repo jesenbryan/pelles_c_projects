@@ -23,7 +23,8 @@ static HWND hFitSlider;      // arc-vs-line preference for tracing (gArcLineBias
 static HWND hFitArcIcon;     // owner-drawn arc symbol at the slider's left (arcs) end
 static HWND hFitLineIcon;    // owner-drawn straight-lines symbol at its right (lines) end
 static HWND hSmoothChk;       // "Smooth strokes" checkbox (gStrokeSmoothing)
-static int controlCount = 9;   // sizing estimate (labels are shorter than buttons)
+static HWND hSpurChk;         // "Spur pruning" checkbox (gSpurPruning), live re-trace
+static int controlCount = 10;   // sizing estimate (labels are shorter than buttons)
 
 // Fit slider: FIT_SLIDER_STEPS + 1 positions in 25% steps, left = arcs,
 // right = lines, middle = default. Position p maps to
@@ -219,6 +220,8 @@ static void LayoutUI(HWND hWnd)
 	MoveWindow(hFitLineIcon, centerX + btnW - FIT_ICON_SIZE, y + 1, FIT_ICON_SIZE, FIT_ICON_SIZE, TRUE);
 	y += btnH + spacing;
 	MoveWindow(hSmoothChk, centerX, y, btnW, 24, TRUE);
+	y += 24 + 2;
+	MoveWindow(hSpurChk, centerX, y, btnW, 24, TRUE);
 }
 
 LRESULT CALLBACK WndProcUI(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -275,6 +278,12 @@ LRESULT CALLBACK WndProcUI(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         hSmoothChk = CreateWindowEx(0, L"BUTTON", L"Smooth strokes", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
                                     20, 400, 300, 24, hWnd, (HMENU)ID_SMOOTH_STROKES, GetModuleHandle(NULL), NULL);
         SendMessage(hSmoothChk, BM_SETCHECK, gStrokeSmoothing ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        // Spur pruning on/off (pipeline.c, gSpurPruning) for a live
+        // with/without demo; on by default.
+        hSpurChk = CreateWindowEx(0, L"BUTTON", L"Spur pruning", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                  20, 430, 300, 24, hWnd, (HMENU)ID_SPUR_PRUNING, GetModuleHandle(NULL), NULL);
+        SendMessage(hSpurChk, BM_SETCHECK, gSpurPruning ? BST_CHECKED : BST_UNCHECKED, 0);
 
         SendMessage(hSlider, TBM_SETRANGE, TRUE, MAKELPARAM(1, 10));
         SendMessage(hSlider, TBM_SETPOS, TRUE, (LPARAM)thickness);
@@ -387,6 +396,15 @@ LRESULT CALLBACK WndProcUI(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		    gStrokeSmoothing = (SendMessage(hSmoothChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
 		    if (hWndGL) SetFocus(hWndGL);   // keep Ctrl+Z etc. going to the canvas
 		}
+		else if (LOWORD(wParam) == ID_SPUR_PRUNING)
+		{
+		    gSpurPruning = (SendMessage(hSpurChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+		    // Re-trace right away if the reconstruction is on screen, so the
+		    // with/without difference shows live (same as the fit slider).
+		    if ((canvas.showSegments || canvas.comparisonMode) && canvas.strokeCount > 0)
+		        RunTracePipeline();
+		    if (hWndGL) { InvalidateRect(hWndGL, NULL, FALSE); SetFocus(hWndGL); }
+		}
 		else if (LOWORD(wParam) == ID_COMPARISON)
 		{
 		    // Toggle between showing original strokes vs. reconstructed arc line
@@ -483,4 +501,19 @@ void SetComparisonModeUI(BOOL on)
         SendMessage(hComparisonBtn, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
 
     if (hWndGL) InvalidateRect(hWndGL, NULL, FALSE);
+}
+
+void SetTraceSettingsUI(float arcLineBias, BOOL spurPruning)
+{
+    gArcLineBias = arcLineBias;
+    gSpurPruning = spurPruning;
+
+    int pos = (int)(arcLineBias * FIT_SLIDER_STEPS + 0.5f);
+    if (hFitSlider)
+    {
+        SendMessage(hFitSlider, TBM_SETPOS, TRUE, pos);
+        updateFitLabel(pos);
+    }
+    if (hSpurChk)
+        SendMessage(hSpurChk, BM_SETCHECK, spurPruning ? BST_CHECKED : BST_UNCHECKED, 0);
 }

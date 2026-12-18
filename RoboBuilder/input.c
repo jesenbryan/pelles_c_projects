@@ -4870,3 +4870,46 @@ LRESULT handleInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, AppState*
 
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
+
+// See input.h. The kind-specific buttons are shown/hidden by
+// applyEditorModeVisibility when the Robot editor is opened, not here.
+void showRobotSceneOnPanel(AppState* app, float robotScale)
+{
+    RobotScene* scene = &app->robotScene;
+
+    graphicsSetActiveRobotKind(scene->activeKind);
+    SendMessage(app->ui.hRobotSelector, CB_SETCURSEL, (WPARAM)scene->activeKind, 0);
+
+    PointF center;
+    float bodyW, legW;
+    switch (scene->activeKind)
+    {
+        case ROBOT_KIND_ROCKY:
+            center = getRockyCenter(scene->rocky);
+            bodyW = scene->rocky.bodyWeight; legW = scene->rocky.legWeight;
+            break;
+        case ROBOT_KIND_STILO:
+            center = getStiloCenter(scene->stilo);
+            bodyW = scene->stilo.bodyWeight; legW = scene->stilo.legWeight;
+            break;
+        case ROBOT_KIND_SEMNI:
+        default:
+            center = getCenter(scene->robot);
+            bodyW = scene->robot.bodyWeight; legW = scene->robot.legWeight;
+            break;
+    }
+    if (robotScale != graphicsGetRobotScale())
+        graphicsSetRobotScale(robotScale, center.x, center.y);
+
+    int pos = (int)(robotScale * 100.0f + 0.5f);
+    wchar_t buf[32];
+    SendMessage(app->ui.hScaleSlider, TBM_SETPOS, TRUE, pos);
+    wsprintf(buf, L"Scale: %d.%02d", pos / 100, pos % 100);
+    SetWindowText(app->ui.hScaleLabel, buf);
+
+    SendMessage(app->ui.hRockyToggleLegButton, BM_SETCHECK, scene->rocky.legHidden ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessage(app->ui.hRockyToggleBodyButton, BM_SETCHECK, scene->rocky.bodyHidden ? BST_CHECKED : BST_UNCHECKED, 0);
+    refreshWeightEdit(app);
+    syncWeightRatioSlider(app, bodyW, legW);
+    updateRobotSizeLabel(app);
+}

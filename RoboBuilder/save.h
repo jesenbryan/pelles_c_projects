@@ -128,3 +128,35 @@ int saveSemniAsRobLeg(AppState* app);
 // (50/50) between Leg1.txt and Leg2.txt. Returns 0 if any of the three
 // files can't be opened for writing, 1 on success.
 int saveStiloAsRobLeg(AppState* app);
+
+// ---- Test start (Simulation's Save Start / Load Start buttons) ----
+//
+// Everything needed to repeat one simulation run: the active robot's exact
+// pose/geometry/weights, the Robot Size, the raw environment strokes, and the
+// settings that change how those strokes are traced. Written as KEY=value
+// text with 9 significant digits, which reads back to exactly the same float.
+typedef struct {
+    RobotKind kind;
+    RobotScene scene;        // only the active kind's struct is stored/loaded
+    float robotScale;        // Robot Size slider
+    float arcLineBias;       // Arcs/Lines slider
+    BOOL  spurPruning;
+    BOOL  slowMotion;
+    int   windowWidth, windowHeight;   // the trace raster depends on the window size
+    int   strokeCount, pointCount;     // pointCount counts floats, like canvas.pointCount
+    int*      strokeStart;             // malloc'd by loadTestStart/copyEnvironmentToTestStart
+    float*    strokeWidth;
+    COLORREF* strokeCol;
+    int*      strokeLay;
+    float*    pts;
+} TestStart;
+
+// Copies the current environment strokes into "t" (allocates). 0 = no memory.
+int  copyEnvironmentToTestStart(TestStart* t);
+void freeTestStart(TestStart* t);
+
+int saveTestStart(const char* filename, const TestStart* t);   // 1 = written completely
+// 1 = read completely. 0 = missing, incomplete or not a test start file; "t"
+// then holds nothing to free. t->scene must be filled with the current scene
+// by the caller first: fields the file doesn't mention keep their value.
+int loadTestStart(const char* filename, TestStart* t);

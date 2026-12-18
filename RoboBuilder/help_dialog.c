@@ -38,6 +38,10 @@ static const HelpRow kHelpRows[] = {
     { NULL,                              L"G",                   L"Nudge the robot down" },
     { NULL,                              L"Shift + G",           L"Toggle auto gravity" },
     { NULL,                              L"Shift + W",           L"Toggle Walk" },
+    { NULL,                              L"Save Start button",   L"Save the robot and environment as a test start" },
+    { NULL,                              L"Load Start button",   L"Load a test start again" },
+    { NULL,                              L"View > Smooth Motion", L"Draw the motion smoothly (on/off)" },
+    { NULL,                              L"Reset button",        L"Put the robot back to the start of this test" },
 };
 #define HELP_ROW_COUNT (sizeof(kHelpRows) / sizeof(kHelpRows[0]))
 

@@ -115,6 +115,8 @@ static HMENU buildMainMenu(void)
     // locates this same menu via GetSubMenu(hMenuBar, 2), same fixed-index
     // lookup ID_TOGGLE_HIDE_INACTIVE already relies on.
     AppendMenu(hViewMenu, MF_STRING | MF_CHECKED | MF_GRAYED, ID_TOGGLE_SHOW_FPS, L"Show FPS");   // Simulation only -- enabled by canvas.c on entering Simulation
+    // Display-only smoothing of the robot's motion (canvas.c motionBegin); on by default.
+    AppendMenu(hViewMenu, MF_STRING | MF_CHECKED | MF_GRAYED, ID_TOGGLE_SMOOTH_MOTION, L"Smooth Motion");
     // Simulation-only console log toggles (canvas.c's simPhysicsLogEnabled/
     // simFpsLogEnabled, see ui_state.h). Start unchecked (off) and greyed
     // out, since the app starts in Design mode -- canvas.c's mode-switch

@@ -14,6 +14,8 @@
 #include "help_dialog.h"   // For showControlsHelpDialog -- Help > Controls Help... (ID_HELP below)
 #include "env_export.h"   // For saveEnvironmentSegmentsAsTxt (moved out of this file)
 #include "input.h"        // For commitWeightEdit -- File > Save confirms the Weight box first
+#include "file_dialogs.h" // For testStartSaveDialog/testStartOpenDialog -- Save Start / Load Start
+#include "geometry.h"     // For gArcLineBias -- stored in a test start
 #include "debug.h"        // For ClearConsoleLog -- Simulation's Reset button (ID_RESET_ROBOT below)
 #include <math.h>
 #include <windowsx.h>  // GET_X_LPARAM/GET_Y_LPARAM: SIGNED mouse coords (negative when a captured drag leaves the window)
@@ -702,7 +704,8 @@ static float dragRobotLastWX = 0.0f, dragRobotLastWY = 0.0f;
 // messages, so the dwell check itself has to live in WM_TIMER, which is
 // what actually notices time passing.
 #define SHIFT_HOLD_SNAP_MS       700    // how long to hold still before it snaps
-#define SHIFT_HOLD_TOLERANCE_DEG 5.0f   // how close to 0/45/90/135 deg counts as "close enough"
+#define SHIFT_HOLD_TOLERANCE_DEG 5.0f   // how close to a multiple of 30 or 45 deg counts as "close enough"
+#define SHIFT_HOLD_FINE_STEP_DEG 1.0f   // not near one of those: snap to the nearest multiple of this instead
 #define SHIFT_HOLD_JITTER_PX     3      // cursor motion below this still counts as "holding still"
 
 static BOOL  shiftHoldActive       = FALSE; // TRUE while a shift-line drag is in progress
@@ -827,6 +830,19 @@ static BOOL rockyProbe2Enabled = TRUE;
 // whatever garbage a zero-initialized RobotScene would contain).
 static RobotScene simulationStartSnapshot;
 static BOOL haveSimulationStartSnapshot = FALSE;
+
+// "Save Start..." / "Load Start..." (ID_SAVE_TEST_START/ID_LOAD_TEST_START):
+// keep the robot's start pose and the environment in a file, so the exact
+// same run can be repeated later, also after a restart. Same show/hide
+// treatment as hResetBtn. See saveTestStartFromSimulation and
+// loadTestStartIntoSimulation.
+#define TEST_START_FOLDER "TestStarts"
+#define TEST_START_BACKUP "TestStarts\\_before last load.txt"
+#define TEST_START_TOAST_HOLD_MS 4000
+static HWND hSaveStartBtn = NULL;
+static HWND hLoadStartBtn = NULL;
+static char testStartToast[160] = "";
+static DWORD testStartToastTick = 0;   // 0 = nothing to show
 
 HDC canvasGetHDC(void)
 {
@@ -3481,6 +3497,7 @@ static PointF rotateActiveBodyAroundPivot(PointF pivot, float deltaAngle)
 // of the robot is the simplest exact undo.
 typedef struct { Rocky rocky; Semni robot; } SettlePoseBackup;
 static void saveSettlePose(SettlePoseBackup* b)          { b->rocky = app.robotScene.rocky; b->robot = app.robotScene.robot; }
+static BOOL settlePoseUnchanged(const SettlePoseBackup* b)  { return memcmp(&b->rocky, &app.robotScene.rocky, sizeof(Rocky)) == 0 && memcmp(&b->robot, &app.robotScene.robot, sizeof(Semni)) == 0; }
 static void restoreSettlePose(const SettlePoseBackup* b) { app.robotScene.rocky = b->rocky; app.robotScene.robot = b->robot; }
 
 // World centre of settle joint j (see settleJointPtr: Rocky 0 = knee;
@@ -5589,19 +5606,130 @@ static float activeRobotAngleDegrees(void)
     return app.robotScene.robot.angle;
 }
 
-// Mirror of applyGravityStep's own local `wasLanded`, readable by the
-// display-only settle smoothing (settleDisplayBegin, next to
-// renderCombinedFrame). Written in exactly one place, never read by physics.
-static BOOL simLandedForDisplay = FALSE;
+// One settle batch: everything that happens between two gravity steps while
+// the robot rests on something (see the long comments at its call in
+// applyGravityStep). It can be spread over several ticks by the time budget;
+// settleBatchPending is TRUE while it still has calls left to do.
+static BOOL settleBatchPending = FALSE;
+static int settleBatchCalls = 0;           // advanceRockySettle calls done in this batch
+static float settleBatchDropped = 0.0f;    // total settle drop in this batch -- see the drop cap below
+static SettlePoseBackup settleBatchPose;   // pose when the batch was interrupted
+
+static void runSettleBatch(void)
+{
+    double perfSettleStart = perfNowMs();
+    int perfSettleCalls = 0;
+    double perfSlowestCallMs = 0.0; // most expensive advanceRockySettle call so far this tick
+    double perfSlowestSanityMs = 0.0, perfSlowestSeatMs = 0.0; // that call's convergence extras
+    settleBatchPending = FALSE;
+
+    for (int ff = 0; settleBatchCalls < SIMULATION_LEG_SETTLE_FAST_FORWARD_TICKS; ff++)
+    {
+        // Real-time budget cap (SIMULATION_LEG_SETTLE_FAST_FORWARD_
+        // BUDGET_MS -- see config.h's own comment for why this was
+        // added): only checked from this tick's second call onward, so the
+        // very first call of every tick still always happens no
+        // matter how starved this tick already is -- same
+        // forward-progress guarantee SIMULATION_LEG_SETTLE_FAST_
+        // FORWARD_TICKS itself relies on. Any ticks this skips are
+        // simply picked back up on the NEXT WM_TIMER tick:
+        // settleBatchPending makes advanceAutoGravity finish this
+        // batch first, before the next gravity step, so the order
+        // of steps never depends on how fast the machine is.
+        //
+        // Also stops BEFORE a call that would overshoot the budget,
+        // not just after the budget is already gone: one call can
+        // itself take longer than the whole budget, so "elapsed <
+        // budget" alone let a tick run e.g. 8 ms + one more 15 ms
+        // call. Predicts the next call's cost from the slowest call
+        // seen so far this tick.
+        if (ff > 0)
+        {
+            double spentMs = perfNowMs() - perfSettleStart;
+            if (spentMs + perfSlowestCallMs > (double)SIMULATION_LEG_SETTLE_FAST_FORWARD_BUDGET_MS)
+            {
+                // next call would blow this tick's settle budget -- finish on a later tick
+                settleBatchPending = TRUE;
+                saveSettlePose(&settleBatchPose);
+                break;
+            }
+        }
+
+        // Whichever robot is settling (Rocky or Semni) -- these used
+        // to read Rocky's fields unconditionally, so for Semni they
+        // never changed, this loop never saw "something moved", and
+        // it batched up to SIMULATION_LEG_SETTLE_FAST_FORWARD_TICKS
+        // settle calls (each allowed to drop the body) into every
+        // tick: Semni sank many times faster than Rocky.
+        float jointBefore[2] = { 0.0f, 0.0f };
+        for (int j = 0; j < settleJointCount(); j++)
+            jointBefore[j] = *settleJointPtr(j);
+        float bodyBefore = *settleBodyAnglePtr();
+        float comYBefore = settleMassCenter().y;
+
+        double perfCallStart = perfNowMs();
+        advanceRockySettle();
+        double perfCallMs = perfNowMs() - perfCallStart;
+        if (perfCallMs > perfSlowestCallMs)
+        {
+            perfSlowestCallMs = perfCallMs;
+            perfSlowestSanityMs = perfLastSettleSanityMs;
+            perfSlowestSeatMs = perfLastSettleSeatMs;
+        }
+        perfSettleCalls++;
+        settleBatchCalls++;
+
+        if (rockySettleConverged)
+            break; // nothing left to do -- stop early instead of spending the rest of the budget on no-ops
+
+        float kneeDelta = 0.0f;
+        for (int j = 0; j < settleJointCount(); j++)
+        {
+            float d = fabsf(*settleJointPtr(j) - jointBefore[j]);
+            if (d > kneeDelta) kneeDelta = d;
+        }
+        float bodyDelta = fabsf(*settleBodyAnglePtr() - bodyBefore);
+
+        if (kneeDelta > SIMULATION_LEG_SETTLE_FAST_FORWARD_MAX_STEP_DEG
+            || bodyDelta > SIMULATION_LEG_SETTLE_FAST_FORWARD_MAX_STEP_DEG)
+            break; // that call moved something by a visually real amount -- don't batch any further this tick
+
+        // Also stop once the body has DROPPED a real amount this
+        // tick: SIMULATION_LEG_SETTLE_MAX_DROP_PER_TICK caps a single
+        // settle call's drop at one gravity step, and batching
+        // several such calls would otherwise let a settling robot
+        // sink faster than gravity itself moves it.
+        settleBatchDropped += comYBefore - settleMassCenter().y;
+        if (settleBatchDropped >= SIMULATION_LEG_SETTLE_MAX_DROP_PER_TICK)
+            break;
+    }
+
+    double perfSettleElapsed = perfNowMs() - perfSettleStart;
+    if (perfSettleElapsed >= (double)SIMULATION_PERF_WARN_FRAME_MS)
+    {
+        SIM_FPS_LOG("[PERF] settle fast-forward took %.2fms across %d advanceRockySettle call(s) (avg %.2fms/call, slowest %.2fms [sanityCheck=%.2fms seat=%.2fms probes=%.2fms], budget %dms) -- this ran INSIDE the current WM_TIMER tick, before its own repaint was even scheduled\n",
+               perfSettleElapsed, perfSettleCalls,
+               perfSettleCalls > 0 ? perfSettleElapsed / (double)perfSettleCalls : 0.0,
+               perfSlowestCallMs, perfSlowestSanityMs, perfSlowestSeatMs,
+               perfSlowestCallMs - perfSlowestSanityMs - perfSlowestSeatMs,
+               SIMULATION_LEG_SETTLE_FAST_FORWARD_BUDGET_MS);
+    }
+}
+
+// gravityWasLanded persists across applyGravityStep calls: TRUE means the
+// robot was already resting as of the last call, so this tick's prints (and
+// any nested [COLLIDE] prints) are suppressed unless something actually
+// changes -- see gSuppressGravityDebug's own comment above. At file scope so
+// resetSimulationRunState can clear it.
+static BOOL gravityWasLanded = FALSE;
+
+static void motionRecord(void);   // smooth motion's pose history, next to renderCombinedFrame
+extern BOOL smoothMotionEnabled;
 
 static BOOL applyGravityStep(HWND hWnd, float step)
 {
-    // wasLanded persists across calls (it's a local static): TRUE means the
-    // robot was already resting as of the last call, so this tick's prints
-    // (and any nested [COLLIDE] prints) are suppressed unless something
-    // actually changes -- see gSuppressGravityDebug's own comment above.
-    static BOOL wasLanded = FALSE;
-    BOOL suppressThisCall = wasLanded;
+    BOOL suppressThisCall = gravityWasLanded;
+    settleBatchPending = FALSE;
     gSuppressGravityDebug = suppressThisCall;
 
     float yBefore = activeRobotDebugY();
@@ -5778,7 +5906,7 @@ static BOOL applyGravityStep(HWND hWnd, float step)
         // happens (rockySettleConverged), which is what actually keeps
         // this from reading as endless vibration.
         //
-        // !suppressThisCall here means a FRESH landing (wasLanded was
+        // !suppressThisCall here means a FRESH landing (gravityWasLanded was
         // FALSE going into this call) -- reset the convergence flag AND
         // both probes' step sizes right at that moment so a robot that's
         // lifted off (E/Q, a drag, or just walking off a ledge) and lands
@@ -5884,101 +6012,14 @@ static BOOL applyGravityStep(HWND hWnd, float step)
             // renderCombinedFrame itself was slow. See renderCombinedFrame's
             // own [PERF] instrumentation for the render-side half of this
             // same investigation.
-            double perfSettleStart = perfNowMs();
-            int perfSettleCalls = 0;
-            double perfSlowestCallMs = 0.0; // most expensive advanceRockySettle call so far this tick
-            double perfSlowestSanityMs = 0.0, perfSlowestSeatMs = 0.0; // that call's convergence extras
-            float comYDroppedThisTick = 0.0f; // total settle drop this tick -- see the drop cap below
-
-            for (int ff = 0; ff < SIMULATION_LEG_SETTLE_FAST_FORWARD_TICKS; ff++)
-            {
-                // Real-time budget cap (SIMULATION_LEG_SETTLE_FAST_FORWARD_
-                // BUDGET_MS -- see config.h's own comment for why this was
-                // added): only checked from the second call onward, so the
-                // very first call of every tick still always happens no
-                // matter how starved this tick already is -- same
-                // forward-progress guarantee SIMULATION_LEG_SETTLE_FAST_
-                // FORWARD_TICKS itself relies on. Any ticks this skips are
-                // simply picked back up on the NEXT WM_TIMER tick, since
-                // this whole loop just runs again as long as
-                // rockySettleConverged is still FALSE.
-                //
-                // Also stops BEFORE a call that would overshoot the budget,
-                // not just after the budget is already gone: one call can
-                // itself take longer than the whole budget, so "elapsed <
-                // budget" alone let a tick run e.g. 8 ms + one more 15 ms
-                // call. Predicts the next call's cost from the slowest call
-                // seen so far this tick.
-                if (ff > 0)
-                {
-                    double spentMs = perfNowMs() - perfSettleStart;
-                    if (spentMs + perfSlowestCallMs > (double)SIMULATION_LEG_SETTLE_FAST_FORWARD_BUDGET_MS)
-                        break; // next call would blow this tick's settle budget -- finish on a later tick
-                }
-
-                // Whichever robot is settling (Rocky or Semni) -- these used
-                // to read Rocky's fields unconditionally, so for Semni they
-                // never changed, this loop never saw "something moved", and
-                // it batched up to SIMULATION_LEG_SETTLE_FAST_FORWARD_TICKS
-                // settle calls (each allowed to drop the body) into every
-                // tick: Semni sank many times faster than Rocky.
-                float jointBefore[2] = { 0.0f, 0.0f };
-                for (int j = 0; j < settleJointCount(); j++)
-                    jointBefore[j] = *settleJointPtr(j);
-                float bodyBefore = *settleBodyAnglePtr();
-                float comYBefore = settleMassCenter().y;
-
-                double perfCallStart = perfNowMs();
-                advanceRockySettle();
-                double perfCallMs = perfNowMs() - perfCallStart;
-                if (perfCallMs > perfSlowestCallMs)
-                {
-                    perfSlowestCallMs = perfCallMs;
-                    perfSlowestSanityMs = perfLastSettleSanityMs;
-                    perfSlowestSeatMs = perfLastSettleSeatMs;
-                }
-                perfSettleCalls++;
-
-                if (rockySettleConverged)
-                    break; // nothing left to do -- stop early instead of spending the rest of the budget on no-ops
-
-                float kneeDelta = 0.0f;
-                for (int j = 0; j < settleJointCount(); j++)
-                {
-                    float d = fabsf(*settleJointPtr(j) - jointBefore[j]);
-                    if (d > kneeDelta) kneeDelta = d;
-                }
-                float bodyDelta = fabsf(*settleBodyAnglePtr() - bodyBefore);
-
-                if (kneeDelta > SIMULATION_LEG_SETTLE_FAST_FORWARD_MAX_STEP_DEG
-                    || bodyDelta > SIMULATION_LEG_SETTLE_FAST_FORWARD_MAX_STEP_DEG)
-                    break; // that call moved something by a visually real amount -- don't batch any further this tick
-
-                // Also stop once the body has DROPPED a real amount this
-                // tick: SIMULATION_LEG_SETTLE_MAX_DROP_PER_TICK caps a single
-                // settle call's drop at one gravity step, and batching
-                // several such calls would otherwise let a settling robot
-                // sink faster than gravity itself moves it.
-                comYDroppedThisTick += comYBefore - settleMassCenter().y;
-                if (comYDroppedThisTick >= SIMULATION_LEG_SETTLE_MAX_DROP_PER_TICK)
-                    break;
-            }
-
-            double perfSettleElapsed = perfNowMs() - perfSettleStart;
-            if (perfSettleElapsed >= (double)SIMULATION_PERF_WARN_FRAME_MS)
-            {
-                SIM_FPS_LOG("[PERF] settle fast-forward took %.2fms across %d advanceRockySettle call(s) (avg %.2fms/call, slowest %.2fms [sanityCheck=%.2fms seat=%.2fms probes=%.2fms], budget %dms) -- this ran INSIDE the current WM_TIMER tick, before its own repaint was even scheduled\n",
-                       perfSettleElapsed, perfSettleCalls,
-                       perfSettleCalls > 0 ? perfSettleElapsed / (double)perfSettleCalls : 0.0,
-                       perfSlowestCallMs, perfSlowestSanityMs, perfSlowestSeatMs,
-                       perfSlowestCallMs - perfSlowestSanityMs - perfSlowestSeatMs,
-                       SIMULATION_LEG_SETTLE_FAST_FORWARD_BUDGET_MS);
-            }
+            settleBatchCalls = 0;
+            settleBatchDropped = 0.0f;
+            runSettleBatch();
         }
     }
 
-    wasLanded = landed;
-    simLandedForDisplay = landed; // see settleDisplayBegin (display-only settle smoothing)
+    gravityWasLanded = landed;
+    if (smoothMotionEnabled && appMode == APP_MODE_SIMULATION) motionRecord();
     InvalidateRect(hWnd, NULL, FALSE);
     return landed;
 }
@@ -6188,6 +6229,14 @@ static DWORD rockyEQHoldLastReviveTick = 0;
 // directly from WM_MOUSEMOVE (so mouse movement itself keeps driving the
 // fall forward instead of blocking it) -- both funnel through here so the
 // physics can never disagree no matter which message actually triggered it.
+//
+// The elapsed time is spent in fixed SIMULATION_AUTO_GRAVITY_STEP_MS steps
+// (the rest is kept for the next call), and each step does exactly the same
+// work however the calls happen to arrive. So the same start always gives the
+// same run -- needed for Reset / Load Start to repeat a test exactly.
+static DWORD autoGravityPendingMs = 0;     // elapsed time not simulated yet
+static int restingStepsSinceSwingCheck = 0;
+
 static void advanceAutoGravity(HWND hWnd)
 {
     if (!autoGravityActive || appMode != APP_MODE_SIMULATION) return;
@@ -6213,11 +6262,14 @@ static void advanceAutoGravity(HWND hWnd)
 
     autoGravityLastTickTime = now;
 
+    autoGravityPendingMs += elapsed;
+    if (autoGravityPendingMs < SIMULATION_AUTO_GRAVITY_STEP_MS) return;
+
     // Cap against real elapsed time FIRST, then scale down for Slow Motion
     // -- capping the already-scaled value would let a real stall (elapsed
     // > MAX_DT_MS) sneak back under the cap purely because it got divided
     // down, defeating the whole point of the cap.
-    float simElapsed = (float)elapsed * simTimeScale;
+    float simElapsed = (float)SIMULATION_AUTO_GRAVITY_STEP_MS * simTimeScale;
 
     // Real-world gravity (SIMULATION_GRAVITY_MPS2, 9.81 m/s^2), converted
     // into robot world units with the same mm-per-unit scale the "Size:
@@ -6232,94 +6284,112 @@ static void advanceAutoGravity(HWND hWnd)
     float accelUnitsPerMs2 = (SIMULATION_GRAVITY_MPS2 * 0.001f) / mmPerUnit;
     float maxVelocity = SIMULATION_AUTO_GRAVITY_MAX_VELOCITY_MPS / mmPerUnit;
 
-    autoGravityVelocity += accelUnitsPerMs2 * simElapsed;
-    if (autoGravityVelocity > maxVelocity)
-        autoGravityVelocity = maxVelocity;
-
-    float step = autoGravityVelocity * simElapsed;
-
-    // A single velocity-scaled step here can be MUCH bigger than the
-    // plain G press's fixed SIMULATION_GRAVITY_STEP -- up to 100x, at the
-    // velocity/elapsed-time caps just above (SIMULATION_AUTO_GRAVITY_MAX_
-    // VELOCITY_PER_MS * SIMULATION_AUTO_GRAVITY_MAX_DT_MS) -- which is
-    // exactly what a real stall produces (a burst of WM_MOUSEWHEEL zoom
-    // events is a common real trigger: each one forces a synchronous
-    // UpdateWindow that can starve AUTO_GRAVITY_TIMER_ID for a while, so
-    // the next tick's catch-up elapsed time balloons toward its cap).
-    // applyGravityStep's own GRAVITY_CONTACT_SEARCH_ITERATIONS binary
-    // search only narrows the gap AFTER it already detected a collision
-    // at the far end of a step -- it does nothing for a step that's
-    // simply bigger than the ground line's own thickness, which can
-    // carry the robot from cleanly above a thin line to cleanly below it
-    // in one jump, with the end-of-step check reporting "not touching"
-    // because it's already through to the other side. That's tunneling,
-    // not a resting-precision problem, and no amount of searching WITHIN
-    // one oversized step can catch it. Splitting into a sequence of
-    // SIMULATION_GRAVITY_STEP-sized sub-steps -- the same size a plain G
-    // press already uses without this problem -- guarantees the
-    // environment gets tested at least once per that increment on the
-    // way down, so a thin line can never be skipped over unnoticed no
-    // matter how large the originally requested step was.
-    float remaining = step;
-    BOOL landedThisTick = FALSE;
-
-    while (remaining > 0.0f)
+    while (autoGravityPendingMs >= SIMULATION_AUTO_GRAVITY_STEP_MS)
     {
-        float subStep = (remaining > SIMULATION_GRAVITY_STEP) ? SIMULATION_GRAVITY_STEP : remaining;
-        remaining -= subStep;
+        autoGravityPendingMs -= SIMULATION_AUTO_GRAVITY_STEP_MS;
+        BOOL landedThisTick = FALSE;
 
-        if (applyGravityStep(hWnd, subStep))
+        if (settleBatchPending && settlePoseUnchanged(&settleBatchPose))
         {
+            // The last step's settle batch ran out of its time budget --
+            // finish it before the next gravity step. (If something else moved
+            // the robot in between, it's dropped and a normal step follows.)
+            runSettleBatch();
+            InvalidateRect(hWnd, NULL, FALSE);
             landedThisTick = TRUE;
-            break;
         }
-    }
-
-    if (landedThisTick)
-        autoGravityVelocity = 0.0f; // landed -- next fall starts from rest
-
-#if SIMULATION_SETTLE_FRAME_DIAG
-    // One line per gravity tick (see config.h): solver pose + probe step sizes,
-    // to measure the per-frame settle motion from the log.
-    if (settleSupportedKind())
-        SIM_LOG("[FRAME] t=%lu landed=%d conv=%d body=%.4f joint=%.4f bodyStep=%.4f jointStep=%.4f\n",
-                (unsigned long)now, (int)landedThisTick, (int)rockySettleConverged,
-                *settleBodyAnglePtr(), *settleJointPtr(0), rockyBodySettleStep, rockyKneeSettleStep);
-#endif
-
-    // Keep the passive joint swing (Probe 2) watching for as long as Auto
-    // Gravity is on. Once a settle converges, advanceRockySettle stops
-    // probing until something re-arms it -- a fresh landing, or an E/Q
-    // press (reviveRockyBodyProbeStepSizes). So a pose that became
-    // unbalanced without either of those (e.g. it had already converged
-    // before Auto Gravity was turned on) used to just sit there until the
-    // user tapped E or Q. Now: while Auto Gravity is on and the robot is
-    // resting with a converged settle, check every
-    // SIMULATION_PASSIVE_SWING_WATCH_MS whether the leg or the body could
-    // still swing down around a joint; if so, re-arm the settle exactly
-    // like a fresh landing does, and the probes take it from there.
-    // Rate-limited because each check is a handful of trial poses.
-    if (landedThisTick && rockySettleConverged && settleSupportedKind())
-    {
-        static DWORD lastSwingWatchTick = 0;
-        if (now - lastSwingWatchTick >= SIMULATION_PASSIVE_SWING_WATCH_MS)
+        else
         {
-            lastSwingWatchTick = now;
-            if (passiveJointSwingWouldMove())
+            autoGravityVelocity += accelUnitsPerMs2 * simElapsed;
+            if (autoGravityVelocity > maxVelocity)
+                autoGravityVelocity = maxVelocity;
+
+            float step = autoGravityVelocity * simElapsed;
+
+            // A single velocity-scaled step here can be MUCH bigger than the
+            // plain G press's fixed SIMULATION_GRAVITY_STEP -- up to 100x, at the
+            // velocity/elapsed-time caps just above (SIMULATION_AUTO_GRAVITY_MAX_
+            // VELOCITY_PER_MS * SIMULATION_AUTO_GRAVITY_MAX_DT_MS) -- which is
+            // exactly what a real stall produces (a burst of WM_MOUSEWHEEL zoom
+            // events is a common real trigger: each one forces a synchronous
+            // UpdateWindow that can starve AUTO_GRAVITY_TIMER_ID for a while, so
+            // the next tick's catch-up elapsed time balloons toward its cap).
+            // applyGravityStep's own GRAVITY_CONTACT_SEARCH_ITERATIONS binary
+            // search only narrows the gap AFTER it already detected a collision
+            // at the far end of a step -- it does nothing for a step that's
+            // simply bigger than the ground line's own thickness, which can
+            // carry the robot from cleanly above a thin line to cleanly below it
+            // in one jump, with the end-of-step check reporting "not touching"
+            // because it's already through to the other side. That's tunneling,
+            // not a resting-precision problem, and no amount of searching WITHIN
+            // one oversized step can catch it. Splitting into a sequence of
+            // SIMULATION_GRAVITY_STEP-sized sub-steps -- the same size a plain G
+            // press already uses without this problem -- guarantees the
+            // environment gets tested at least once per that increment on the
+            // way down, so a thin line can never be skipped over unnoticed no
+            // matter how large the originally requested step was.
+            float remaining = step;
+
+            while (remaining > 0.0f)
             {
-                SIM_LOG("[SETTLE] Auto Gravity watch: the leg or body can still swing down around a joint -- re-arming the settle\n");
-                rockySettleConverged = FALSE;
-                rockyKneeSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
-                semniHipSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
-                rockyBodySettleStep = SIMULATION_BODY_SETTLE_STEP_DEG;
-                rockyBothProbesCommittedStreak = 0;
-                rockyKneeSettleGrowthStreak = 0;
-                rockyBodySettleGrowthStreak = 0;
-                rockyPivotSide = 0;
-                rockyBodyLastCommitDir = 0;
-                rockyToppleLastPivotCategory = 0;
-                rockyBodyReversalBlockedStreak = 0;
+                float subStep = (remaining > SIMULATION_GRAVITY_STEP) ? SIMULATION_GRAVITY_STEP : remaining;
+                remaining -= subStep;
+
+                if (applyGravityStep(hWnd, subStep))
+                {
+                    landedThisTick = TRUE;
+                    break;
+                }
             }
+        }
+
+        if (landedThisTick)
+            autoGravityVelocity = 0.0f; // landed -- next fall starts from rest
+
+        // Keep the passive joint swing (Probe 2) watching for as long as Auto
+        // Gravity is on. Once a settle converges, advanceRockySettle stops
+        // probing until something re-arms it -- a fresh landing, or an E/Q
+        // press (reviveRockyBodyProbeStepSizes). So a pose that became
+        // unbalanced without either of those (e.g. it had already converged
+        // before Auto Gravity was turned on) used to just sit there until the
+        // user tapped E or Q. Now: while Auto Gravity is on and the robot is
+        // resting with a converged settle, check every
+        // SIMULATION_PASSIVE_SWING_WATCH_MS whether the leg or the body could
+        // still swing down around a joint; if so, re-arm the settle exactly
+        // like a fresh landing does, and the probes take it from there.
+        // Rate-limited because each check is a handful of trial poses.
+        // Counted in simulation steps, not real time, so it always falls on the
+        // same step of a repeated run.
+        if (landedThisTick && rockySettleConverged && settleSupportedKind())
+        {
+            restingStepsSinceSwingCheck++;
+            if (restingStepsSinceSwingCheck * SIMULATION_AUTO_GRAVITY_STEP_MS >= SIMULATION_PASSIVE_SWING_WATCH_MS)
+            {
+                restingStepsSinceSwingCheck = 0;
+                if (passiveJointSwingWouldMove())
+                {
+                    SIM_LOG("[SETTLE] Auto Gravity watch: the leg or body can still swing down around a joint -- re-arming the settle\n");
+                    rockySettleConverged = FALSE;
+                    rockyKneeSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
+                    semniHipSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
+                    rockyBodySettleStep = SIMULATION_BODY_SETTLE_STEP_DEG;
+                    rockyBothProbesCommittedStreak = 0;
+                    rockyKneeSettleGrowthStreak = 0;
+                    rockyBodySettleGrowthStreak = 0;
+                    rockyPivotSide = 0;
+                    rockyBodyLastCommitDir = 0;
+                    rockyToppleLastPivotCategory = 0;
+                    rockyBodyReversalBlockedStreak = 0;
+                }
+            }
+        }
+
+        // Resting: one step per call is enough, don't spend a slow frame's
+        // backlog on several settle batches at once.
+        if (landedThisTick)
+        {
+            autoGravityPendingMs = 0;
+            break;
         }
     }
 
@@ -7834,6 +7904,18 @@ void canvasRenderFrame(float dimAmount)
         }
     }
 
+    // Save Start / Load Start feedback, above the three toasts below.
+    if (testStartToastTick != 0 && appMode == APP_MODE_SIMULATION
+        && GetTickCount() - testStartToastTick < TEST_START_TOAST_HOLD_MS)
+    {
+        glColor4f(0.1f, 0.3f, 0.7f, 1.0f);
+        glRasterPos2i(10, 68);
+        glPushAttrib(GL_LIST_BIT);
+        glListBase(fontBase - 32);
+        glCallLists((GLsizei)strlen(testStartToast), GL_UNSIGNED_BYTE, testStartToast);
+        glPopAttrib();
+    }
+
     // Shift+W's "WALK ON"/"WALK OFF" toast -- same stateless-fade pattern
     // as the gravity toast just above, one line higher (y=36 vs y=20) so
     // both can show at once without overlapping if auto-gravity and Walk
@@ -7970,232 +8052,290 @@ void canvasRenderFrame(float dimAmount)
 // whole point is seeing the robot posed clearly within its environment,
 // and dragging it into a starting position (WM_LBUTTONDOWN/WM_MOUSEMOVE
 // above). So both subsystems draw at full opacity together here instead.
-// ---- Display-only settle smoothing (config.h SIMULATION_SETTLE_DISPLAY_SMOOTH) ----
+// ---- Smooth motion (View > Smooth Motion, display only) ----
 //
-// advanceRockySettle is a step search, not dynamics: its pose moves in
-// uneven per-tick jumps (fast-forward batches of 0.01-1 deg, halving and
-// regrowing step sizes, small back-and-forth while Probe 1 and Probe 2
-// trade moves, a reset to full step size when the Auto Gravity watch
-// re-arms the settle). The SOLVER pose stays exactly as it is; only the
-// pose that gets DRAWN follows it with a velocity- and acceleration-
-// limited tracker (ease-in/ease-out), so the robot moves at a steady,
-// capped angular speed and small reversals are absorbed instead of shown.
+// The settle (advanceRockySettle) is a step search: its pose moves in uneven
+// whole-degree steps and starts/stops abruptly. This evens out only what is
+// DRAWN. Every pose the simulation really had is kept in a short history, and
+// the drawn robot travels along that same history a moment behind (about
+// SIMULATION_SMOOTH_MOTION_S), with a soft start and stop. Body angle, joint
+// angles and position therefore always belong to the same moment, so the
+// drawn pose fits together the way the real one did. Between two history
+// poses it is interpolated and then set exactly onto the ground again
+// (motionSeatOnGround), and the contact dots are computed from it, so it
+// neither sinks in nor floats, and the dots are where it stands.
 //
-// How: renderCombinedFrame (the only draw entry, used by WM_PAINT and
-// main.c's loop) swaps the display pose into app.robotScene for the
-// duration of the draw and swaps the solver pose back right after. The
-// renderer only reads the robot, so physics, hit-tests, saving and the
-// [SETTLE] log never see the display pose. Once the solver stops moving the
-// display reaches it exactly (snap below DISPLAY_SNAP_DEG), so the drawn
-// rest pose is identical to the solver's and there is no drift/jitter at
-// rest. Body angle and each settle joint angle get their own tracker; the
-// translation fields (body/head/butt/y and the stored circle centres) are
-// interpolated by the body tracker's fraction, so the pivot contact stays
-// on the ground while the body rotates around it.
-// Snaps straight to the solver pose (no smoothing) whenever: the switch is
-// 0, not in Simulation, the robot is Stilo (no settle), the robot isn't
-// landed (free fall / Reset / drag), the user is dragging it, the kind
-// changed, or any angle would have to travel more than DISPLAY_SNAP_JUMP_DEG.
-#define SETTLE_DISPLAY_SNAP_DEG       0.002f
-#define SETTLE_DISPLAY_SNAP_JUMP_DEG  120.0f
+// renderCombinedFrame swaps the drawn pose into app.robotScene for the draw
+// and the real one back right after, so physics, hit-tests and saving never
+// see it. At rest the drawn pose is the real one (only lifted out of the
+// ground if the simulation left it slightly inside).
+#define MOTION_HISTORY 1024
+#define MOTION_UNITS_TO_DEG 80.0f     // how many degrees one world unit of travel counts as
+#define MOTION_TELEPORT 60.0          // a bigger single step isn't motion: show it at once
+#define MOTION_SEAT_RANGE 0.03f       // largest ground correction (world units, ~2 mm)
+
+BOOL smoothMotionEnabled = TRUE;      // View > Smooth Motion
 
 typedef struct {
-    float pos;   // displayed value (deg)
-    float vel;   // deg/s, signed
-    float goal;  // low-pass filtered solver value the tracker steers to
-} SettleDisplayAxis;
+    RobotScene scene;
+    BOOL landed;
+    double s;          // distance travelled along the history up to this pose
+} MotionPose;
 
-static BOOL dispSmoothValid = FALSE;
-static RobotKind dispSmoothKind = ROBOT_KIND_SEMNI;
-static double dispSmoothLastMs = 0.0;
-static SettleDisplayAxis dispBody, dispJoint[2];
-static Rocky dispRocky;          // display pose (translation fields used)
-static Semni dispSemni;
-static Rocky savedSolverRocky;   // solver pose, restored after the draw
-static Semni savedSolverSemni;
-static BOOL dispSwapped = FALSE;
+static MotionPose motionHist[MOTION_HISTORY];   // ring buffer
+static int motionFirst = 0, motionCount = 0;
+static double motionDrawS = 0.0, motionDrawV = 0.0;
+static double motionPrevTarget = 0.0;
+static double motionFallV = 0.0;    // last falling speed, for finishing the drawn fall
+static double motionLastMs = 0.0;
+static RobotScene motionRealScene;
+static BOOL motionSwapped = FALSE;
 
-static float* dispJointFieldRocky(Rocky* r, int j) { (void)j; return &r->kneeAngle; }
-static float* dispJointFieldSemni(Semni* s, int j) { return (j == 0) ? &s->kneeAngle : &s->hipAngle; }
+static MotionPose* motionAt(int i) { return &motionHist[(motionFirst + i) % MOTION_HISTORY]; }
 
-// One tracker step: move a.pos toward target with |vel| <= vmax and
-// |dvel/dt| <= amax, braking early enough (v <= sqrt(2*a*dist)) to stop on
-// the target. Returns the new displayed value.
-static float settleDisplayTrack(SettleDisplayAxis* a, float solverValue, float dt)
+static float motionMax(float a, float b) { return (a > b) ? a : b; }
+static float motionDist(PointF a, PointF b) { return hypotf(a.x - b.x, a.y - b.y); }
+
+// How far apart two poses are, in "degrees".
+static float motionStep(const RobotScene* a, const RobotScene* b)
 {
-    // 1) low-pass the solver value (time constant SIMULATION_SETTLE_DISPLAY_LAG_S):
-    //    turns the step search's uneven per-tick increments into a steady
-    //    average speed, so a slow crawl doesn't become stop-and-go
-    float k = (SIMULATION_SETTLE_DISPLAY_LAG_S > 0.0f) ? (1.0f - expf(-dt / SIMULATION_SETTLE_DISPLAY_LAG_S)) : 1.0f;
-    a->goal += (solverValue - a->goal) * k;
-    if (fabsf(solverValue - a->goal) <= SETTLE_DISPLAY_SNAP_DEG)
-        a->goal = solverValue;
-    float target = a->goal;
-    // 2) speed/acceleration-limited tracker towards that goal
-    const float vmax = SIMULATION_SETTLE_DISPLAY_MAX_DEG_PER_S;
-    const float amax = SIMULATION_SETTLE_DISPLAY_ACCEL_DEG_PER_S2;
-    float e = target - a->pos;
-    float ae = fabsf(e);
-    if (ae <= SETTLE_DISPLAY_SNAP_DEG && fabsf(a->vel) <= amax * dt * 2.0f)
+    float deg, move;
+    switch (b->activeKind)
     {
-        a->pos = target;
-        a->vel = 0.0f;
-        return a->pos;
+        case ROBOT_KIND_ROCKY:
+            deg = motionMax(fabsf(b->rocky.angle - a->rocky.angle), fabsf(b->rocky.kneeAngle - a->rocky.kneeAngle));
+            move = motionMax(hypotf(b->rocky.bodyX - a->rocky.bodyX, b->rocky.bodyY - a->rocky.bodyY),
+                             motionDist(a->rocky.kneeCircle, b->rocky.kneeCircle));
+            break;
+        case ROBOT_KIND_STILO:
+            deg = motionMax(fabsf(b->stilo.angle - a->stilo.angle),
+                            motionMax(fabsf(b->stilo.hip1Angle - a->stilo.hip1Angle), fabsf(b->stilo.hip2Angle - a->stilo.hip2Angle)));
+            move = hypotf(b->stilo.headX - a->stilo.headX, b->stilo.y - a->stilo.y);
+            break;
+        case ROBOT_KIND_SEMNI:
+        default:
+            deg = motionMax(fabsf(b->robot.angle - a->robot.angle),
+                            motionMax(fabsf(b->robot.hipAngle - a->robot.hipAngle), fabsf(b->robot.kneeAngle - a->robot.kneeAngle)));
+            move = hypotf(b->robot.headX - a->robot.headX, b->robot.y - a->robot.y);
+            break;
     }
-    float want = sqrtf(2.0f * amax * ae);
-    if (want > vmax) want = vmax;
-    if (e < 0.0f) want = -want;
-    float dv = want - a->vel;
-    float maxDv = amax * dt;
-    if (dv > maxDv) dv = maxDv;
-    if (dv < -maxDv) dv = -maxDv;
-    a->vel += dv;
-    float move = a->vel * dt;
-    // never step past the target in one frame (that would be a visible
-    // overshoot-and-return); land on it and keep only the braking speed
-    if ((e > 0.0f && move > e) || (e < 0.0f && move < e))
-    {
-        move = e;
-        a->vel = 0.0f;
-    }
-    a->pos += move;
-    return a->pos;
+    return motionMax(deg, move * MOTION_UNITS_TO_DEG);
 }
 
-static float lerpf_disp(float a, float b, float t) { return a + (b - a) * t; }
-static PointF lerpPointDisp(PointF a, PointF b, float t) { PointF r; r.x = lerpf_disp(a.x, b.x, t); r.y = lerpf_disp(a.y, b.y, t); return r; }
+static float motionMix(float a, float b, float t) { return a + (b - a) * t; }
+static PointF motionMixP(PointF a, PointF b, float t) { PointF r = { motionMix(a.x, b.x, t), motionMix(a.y, b.y, t) }; return r; }
 
-static void settleDisplaySnap(void)
+// Writes the pose between a and b into app.robotScene.
+static void motionInterpolate(const RobotScene* a, const RobotScene* b, float t)
 {
-    dispSmoothValid = TRUE;
-    dispSmoothKind = app.robotScene.activeKind;
-    dispRocky = app.robotScene.rocky;
-    dispSemni = app.robotScene.robot;
-    dispBody.pos = *settleBodyAnglePtr(); dispBody.vel = 0.0f; dispBody.goal = dispBody.pos;
-    for (int j = 0; j < 2; j++)
+    RobotScene* o = &app.robotScene;
+    switch (b->activeKind)
     {
-        dispJoint[j].pos = (j < settleJointCount()) ? *settleJointPtr(j) : 0.0f;
-        dispJoint[j].vel = 0.0f;
-        dispJoint[j].goal = dispJoint[j].pos;
+        case ROBOT_KIND_ROCKY:
+        {
+            const Rocky *p = &a->rocky, *q = &b->rocky; Rocky* r = &o->rocky;
+            r->bodyX = motionMix(p->bodyX, q->bodyX, t);
+            r->bodyY = motionMix(p->bodyY, q->bodyY, t);
+            r->kneeCircle = motionMixP(p->kneeCircle, q->kneeCircle, t);
+            r->footCircle = motionMixP(p->footCircle, q->footCircle, t);
+            r->angle = motionMix(p->angle, q->angle, t);
+            r->kneeAngle = motionMix(p->kneeAngle, q->kneeAngle, t);
+            break;
+        }
+        case ROBOT_KIND_STILO:
+        {
+            const Stilo *p = &a->stilo, *q = &b->stilo; Stilo* r = &o->stilo;
+            r->headX = motionMix(p->headX, q->headX, t);
+            r->buttX = motionMix(p->buttX, q->buttX, t);
+            r->y = motionMix(p->y, q->y, t);
+            r->hip1Circle = motionMixP(p->hip1Circle, q->hip1Circle, t);
+            r->feet1Circle = motionMixP(p->feet1Circle, q->feet1Circle, t);
+            r->hip2Circle = motionMixP(p->hip2Circle, q->hip2Circle, t);
+            r->feet2Circle = motionMixP(p->feet2Circle, q->feet2Circle, t);
+            r->angle = motionMix(p->angle, q->angle, t);
+            r->hip1Angle = motionMix(p->hip1Angle, q->hip1Angle, t);
+            r->hip2Angle = motionMix(p->hip2Angle, q->hip2Angle, t);
+            break;
+        }
+        case ROBOT_KIND_SEMNI:
+        default:
+        {
+            const Semni *p = &a->robot, *q = &b->robot; Semni* r = &o->robot;
+            r->headX = motionMix(p->headX, q->headX, t);
+            r->buttX = motionMix(p->buttX, q->buttX, t);
+            r->y = motionMix(p->y, q->y, t);
+            r->innerCircle = motionMixP(p->innerCircle, q->innerCircle, t);
+            r->kneeCircle = motionMixP(p->kneeCircle, q->kneeCircle, t);
+            r->footCircle = motionMixP(p->footCircle, q->footCircle, t);
+            r->angle = motionMix(p->angle, q->angle, t);
+            r->hipAngle = motionMix(p->hipAngle, q->hipAngle, t);
+            r->kneeAngle = motionMix(p->kneeAngle, q->kneeAngle, t);
+            break;
+        }
     }
 }
 
-static void settleDisplayBegin(void)
+// Moves the interpolated pose in app.robotScene up until it just doesn't
+// touch the ground lines, or (if both neighbours were resting) down until it
+// does. If that needs more than MOTION_SEAT_RANGE, "fallback" is shown
+// instead: a pose the simulation really had.
+static void motionSeatOnGround(BOOL resting, const RobotScene* fallback)
 {
-    dispSwapped = FALSE;
-    double nowMs = perfNowMs();
-    float dt = (float)((nowMs - dispSmoothLastMs) * 0.001);
-    dispSmoothLastMs = nowMs;
-    if (dt < 0.0f) dt = 0.0f;
-    if (dt > 0.05f) dt = 0.05f; // a stalled frame doesn't turn into one big jump
+    BOOL savedSuppress = gSuppressGravityDebug;
+    gSuppressGravityDebug = TRUE;
 
-#if SIMULATION_SETTLE_DISPLAY_SMOOTH
-    BOOL smoothable = (appMode == APP_MODE_SIMULATION)
-                      && settleSupportedKind()
-                      && simLandedForDisplay
-                      && autoGravityActive
-                      && !app.draggingRobotSim;
-#else
-    BOOL smoothable = FALSE;
-#endif
-    if (!smoothable || !dispSmoothValid || dispSmoothKind != app.robotScene.activeKind)
+    RobotScene base = app.robotScene;
+    BOOL inside = robotCollidesWithEnvironment();
+    if (inside || resting)
     {
-        settleDisplaySnap();
+        float dir = inside ? 1.0f : -1.0f;
+        translateActiveRobot(0.0f, dir * MOTION_SEAT_RANGE);
+        BOOL farInside = robotCollidesWithEnvironment();
+        app.robotScene = base;
+
+        if (inside && farInside)
+            app.robotScene = *fallback;
+        else if (inside != farInside)
+        {
+            // "clear" never touches, "hit" does; ends on the clear side
+            float clear = inside ? MOTION_SEAT_RANGE : 0.0f;
+            float hit   = inside ? 0.0f : MOTION_SEAT_RANGE;
+            for (int i = 0; i < GRAVITY_CONTACT_SEARCH_ITERATIONS; i++)
+            {
+                float mid = (clear + hit) * 0.5f;
+                translateActiveRobot(0.0f, dir * mid);
+                if (robotCollidesWithEnvironment()) hit = mid; else clear = mid;
+                app.robotScene = base;
+            }
+            translateActiveRobot(0.0f, dir * clear);
+        }
+    }
+    gSuppressGravityDebug = savedSuppress;
+}
+
+static void motionRestart(void)
+{
+    motionFirst = 0;
+    motionCount = 1;
+    motionHist[0].scene = app.robotScene;
+    motionHist[0].landed = gravityWasLanded;
+    motionHist[0].s = 0.0;
+    motionDrawS = motionDrawV = motionPrevTarget = 0.0;
+}
+
+// Adds the current real pose to the history, if it changed.
+static void motionRecord(void)
+{
+    if (motionCount == 0) { motionRestart(); return; }
+
+    MotionPose* last = motionAt(motionCount - 1);
+    if (last->scene.activeKind != app.robotScene.activeKind) { motionRestart(); return; }
+
+    double step = motionStep(&last->scene, &app.robotScene);
+    if (step > MOTION_TELEPORT) { motionRestart(); return; }
+    if (step < 1e-5)
+    {
+        last->scene = app.robotScene;   // same pose; keeps weights etc. current
+        last->landed = gravityWasLanded;
         return;
     }
+    if (!gravityWasLanded && autoGravityVelocity > 0.0f)
+        motionFallV = autoGravityVelocity * simTimeScale * 1000.0 * MOTION_UNITS_TO_DEG;
+    double s = last->s + step;
+    if (motionCount == MOTION_HISTORY) { motionFirst = (motionFirst + 1) % MOTION_HISTORY; motionCount--; }
+    MotionPose* p = motionAt(motionCount++);
+    p->scene = app.robotScene;
+    p->landed = gravityWasLanded;
+    p->s = s;
+}
 
-    // Big jumps (arrow-key rotations by the user are only 2 deg, so this
-    // only catches teleports) are shown immediately.
-    float bodyTarget = *settleBodyAnglePtr();
-    BOOL bigJump = fabsf(bodyTarget - dispBody.pos) > SETTLE_DISPLAY_SNAP_JUMP_DEG;
-    for (int j = 0; j < settleJointCount(); j++)
-        if (fabsf(*settleJointPtr(j) - dispJoint[j].pos) > SETTLE_DISPLAY_SNAP_JUMP_DEG) bigJump = TRUE;
-    if (bigJump)
+static void motionBegin(void)
+{
+    motionSwapped = FALSE;
+    double now = perfNowMs();
+    double dt = (now - motionLastMs) * 0.001;
+    motionLastMs = now;
+    if (dt > 0.05) dt = 0.05;
+
+    if (!smoothMotionEnabled || appMode != APP_MODE_SIMULATION || app.draggingRobotSim || gaitActive)
     {
-        settleDisplaySnap();
+        motionCount = 0;
         return;
     }
+    motionRecord();
 
-    // --- advance the trackers ---
-    float bodyOld = dispBody.pos;
-    float bodyNew = settleDisplayTrack(&dispBody, bodyTarget, dt);
-    float frac = 1.0f; // share of the remaining translation to cover this frame
-    float bodyGap = bodyTarget - bodyOld;
-    if (fabsf(bodyGap) > 1e-4f)
+    const MotionPose* newest = motionAt(motionCount - 1);
+    double target = newest->s;
+    if (autoGravityActive && newest->landed && !motionAt(0)->landed)
     {
-        frac = (bodyNew - bodyOld) / bodyGap;
-        if (frac < 0.0f) frac = 0.0f;
-        if (frac > 1.0f) frac = 1.0f;
+        // Landed, but the drawn robot is still just above the ground: finish
+        // the fall at fall speed, up to the touchdown pose.
+        int i = 1;
+        while (!motionAt(i)->landed) i++;
+        motionDrawS += motionFallV * dt;
+        if (motionDrawS >= motionAt(i)->s) motionDrawS = motionAt(i)->s;
+        motionDrawV = 0.0;
     }
-    if (bodyNew == bodyTarget) frac = 1.0f;
-
-    float jointNew[2] = { 0.0f, 0.0f };
-    for (int j = 0; j < settleJointCount(); j++)
-        jointNew[j] = settleDisplayTrack(&dispJoint[j], *settleJointPtr(j), dt);
-
-    if (app.robotScene.activeKind == ROBOT_KIND_ROCKY)
+    else if (autoGravityActive && newest->landed)
     {
-        Rocky* t = &app.robotScene.rocky;
-        Rocky d = *t; // every non-pose field (sizes, weights, flags) straight from the solver
-        d.bodyX = lerpf_disp(dispRocky.bodyX, t->bodyX, frac);
-        d.bodyY = lerpf_disp(dispRocky.bodyY, t->bodyY, frac);
-        d.kneeCircle = lerpPointDisp(dispRocky.kneeCircle, t->kneeCircle, frac);
-        d.footCircle = lerpPointDisp(dispRocky.footCircle, t->footCircle, frac);
-        d.angle = bodyNew;
-        *dispJointFieldRocky(&d, 0) = jointNew[0];
-        dispRocky = d;
-        savedSolverRocky = *t;
-        *t = d;
+        // Critically damped follower: lags by "t" at steady speed, eases in
+        // and out, never passes the real pose and never runs backwards.
+        double t = (rockyKneeHoldE || rockyKneeHoldQ || semniJointHoldE || semniJointHoldQ)
+                   ? SIMULATION_SMOOTH_MOTION_HOLD_S : SIMULATION_SMOOTH_MOTION_S;
+        double w = 2.0 / t, e = exp(-w * dt);
+        double x = motionDrawS - target;
+        double k = (motionDrawV + w * x) * dt;
+        motionDrawV = (motionDrawV - w * k) * e;
+        motionDrawS = target + (x + k) * e;
+        if (motionDrawV < 0.0) motionDrawV = 0.0;
     }
     else
     {
-        Semni* t = &app.robotScene.robot;
-        Semni d = *t;
-        d.headX = lerpf_disp(dispSemni.headX, t->headX, frac);
-        d.buttX = lerpf_disp(dispSemni.buttX, t->buttX, frac);
-        d.y     = lerpf_disp(dispSemni.y, t->y, frac);
-        d.innerCircle = lerpPointDisp(dispSemni.innerCircle, t->innerCircle, frac);
-        d.kneeCircle  = lerpPointDisp(dispSemni.kneeCircle, t->kneeCircle, frac);
-        d.footCircle  = lerpPointDisp(dispSemni.footCircle, t->footCircle, frac);
-        d.angle = bodyNew;
-        for (int j = 0; j < settleJointCount(); j++)
-            *dispJointFieldSemni(&d, j) = jointNew[j];
-        dispSemni = d;
-        savedSolverSemni = *t;
-        *t = d;
+        // Falling, or moved by hand with gravity off: already smooth, show it
+        // directly (whatever lag is left from before fades out quickly).
+        double lag = motionPrevTarget - motionDrawS;
+        motionDrawS = target - ((lag > 0.0) ? lag * exp(-dt / SIMULATION_SMOOTH_MOTION_HOLD_S) : 0.0);
+        motionDrawV = 0.0;
     }
-    dispSwapped = TRUE;
+    motionPrevTarget = target;
+    if (target - motionDrawS < 0.01) { motionDrawS = target; }
+    if (motionDrawS < motionAt(0)->s) motionDrawS = motionAt(0)->s;
 
-#if SIMULATION_SETTLE_FRAME_DIAG
+    // Drop history that's been passed
+    while (motionCount > 1 && motionAt(1)->s <= motionDrawS)
     {
-        static double lastDispLogMs = 0.0;
-        if (nowMs - lastDispLogMs >= 15.0) // ~one line per physics tick, not per 144 Hz frame
-        {
-            lastDispLogMs = nowMs;
-            SIM_LOG("[DISP] ms=%.1f solverBody=%.4f dispBody=%.4f vel=%.2f solverJoint=%.4f dispJoint=%.4f frac=%.3f\n",
-                    nowMs, bodyTarget, bodyNew, dispBody.vel,
-                    *(app.robotScene.activeKind == ROBOT_KIND_ROCKY ? &savedSolverRocky.kneeAngle : &savedSolverSemni.kneeAngle),
-                    jointNew[0], frac);
-        }
+        motionFirst = (motionFirst + 1) % MOTION_HISTORY;
+        motionCount--;
     }
-#endif
+    motionRealScene = app.robotScene;
+    motionSwapped = TRUE;
+    if (motionCount < 2)                // caught up: draw the real pose
+    {
+        motionSeatOnGround(FALSE, &motionRealScene);
+        return;
+    }
+
+    const MotionPose* a = motionAt(0);
+    const MotionPose* b = motionAt(1);
+    float f = (float)((motionDrawS - a->s) / (b->s - a->s));
+
+    motionInterpolate(&a->scene, &b->scene, f);
+    motionSeatOnGround(a->landed && b->landed, (f < 0.5f) ? &a->scene : &b->scene);
 }
 
-static void settleDisplayEnd(void)
+static void motionEnd(void)
 {
-    if (!dispSwapped) return;
-    if (app.robotScene.activeKind == ROBOT_KIND_ROCKY) app.robotScene.rocky = savedSolverRocky;
-    else app.robotScene.robot = savedSolverSemni;
-    dispSwapped = FALSE;
+    if (motionSwapped) app.robotScene = motionRealScene;
+    motionSwapped = FALSE;
 }
 
 static void renderCombinedFrameBody(void);
 
 void renderCombinedFrame(void)
 {
-    settleDisplayBegin();     // swaps the smoothed display pose in (no-op / snap when off)
+    motionBegin();     // swaps the smoothly moving pose in (View > Smooth Motion)
     renderCombinedFrameBody();
-    settleDisplayEnd();       // solver pose back before anything else runs
+    motionEnd();       // real pose back before anything else runs
 }
 
 static void renderCombinedFrameBody(void)
@@ -8386,7 +8526,8 @@ static void updateDrawingPoint(HWND hWnd, int mx, int my, BOOL shiftHeld, BOOL c
     // the axis-lock in most drawing tools.
     //
     // Holding the cursor still (no Ctrl needed) for SHIFT_HOLD_SNAP_MS near
-    // one of those same angles snaps it too -- see the dwell check in
+    // a multiple of 30 or 45 degrees snaps it too, and at any other angle snaps
+    // it to the nearest whole degree -- see the dwell check in
     // WM_TIMER, since a stationary cursor generates no WM_MOUSEMOVE
     // messages for that check to run inside. This function only tracks raw
     // cursor state and applies the lock once WM_TIMER has set
@@ -8643,6 +8784,226 @@ static void printEnvironmentComparison(void)
 #undef CMP_SY
 }
 
+
+// ---- Repeatable simulation runs (Reset, Save Start, Load Start) ----
+
+// Puts every piece of simulation state that isn't the pose itself back to
+// "a run is about to start", so a run started from the same pose in the same
+// environment always begins identically. Leaves Auto Gravity and Slow Motion
+// as the user set them.
+static void resetSimulationRunState(void)
+{
+    autoGravityVelocity = 0.0f;
+    autoGravityLastTickTime = GetTickCount();
+    autoGravityPendingMs = 0;
+    restingStepsSinceSwingCheck = 0;
+    settleBatchPending = FALSE;
+    motionCount = 0;   // show the new start pose at once
+    gravityWasLanded = FALSE;
+    postRotateSettleActive = FALSE;
+
+    rockySettleConverged = FALSE;
+    rockyKneeSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
+    semniHipSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
+    rockyBodySettleStep = SIMULATION_BODY_SETTLE_STEP_DEG;
+    rockyBothProbesCommittedStreak = 0;
+    rockyKneeSettleGrowthStreak = 0;
+    rockyBodySettleGrowthStreak = 0;
+    rockyPivotSide = 0;
+    rockyBodyLastCommitDir = 0;
+    rockyToppleLastPivotCategory = 0;
+    rockyBodyReversalBlockedStreak = 0;
+    rockyKneeSettleSuppressed = FALSE;
+}
+
+// 100% zoom, centered on the robot's center of mass. The camera stores pan
+// as a fraction of the current half-extent (sim_camera.c), so centering means
+// panFrac = robotPoint / robotHalfExtent at zoom 1 -- same half-extent math
+// robotPointToEnvWorld uses.
+static void centerSimulationViewOnRobot(void)
+{
+    simCameraReset();
+    if (glWindowWidth <= 0 || glWindowHeight <= 0) return;
+
+    float aspect = (float)glWindowWidth / (float)glWindowHeight;
+    float robotHalfY = ROBOT_VIEW_HALF_EXTENT / (simCameraGetZoom() * graphicsGetRobotScale());
+    float robotHalfX = robotHalfY * aspect;
+    PointF robotCenter = computeSimulationMassCenterWorld(&app);
+    if (robotHalfX > 0.0f && robotHalfY > 0.0f)
+        simCameraSetPanFraction(robotCenter.x / robotHalfX, robotCenter.y / robotHalfY);
+}
+
+static void showTestStartToast(const char* prefix, const char* path)
+{
+    const char* name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    snprintf(testStartToast, sizeof(testStartToast), "%s: %s", prefix, name);
+    testStartToastTick = GetTickCount();
+}
+
+// Fills "t" with the robot, environment and settings as they are right now.
+static BOOL captureTestStart(TestStart* t)
+{
+    t->kind = app.robotScene.activeKind;
+    t->scene = app.robotScene;
+    t->robotScale = graphicsGetRobotScale();
+    t->arcLineBias = gArcLineBias;
+    t->spurPruning = gSpurPruning;
+    t->slowMotion = (simTimeScale != 1.0f);
+    t->windowWidth = glWindowWidth;
+    t->windowHeight = glWindowHeight;
+    return copyEnvironmentToTestStart(t);
+}
+
+static void saveTestStartFromSimulation(HWND hWnd)
+{
+    if (canvas.strokeCount < 1)
+    {
+        MessageBoxW(hWnd, L"There is no drawn environment to save.\n\nA test start needs a drawn environment. An uploaded image can't be saved with it.",
+                    L"Save Start", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    // Captured BEFORE the dialog opens: the simulation keeps running behind
+    // it, and what counts is where the robot was when the button was clicked.
+    TestStart t;
+    if (!captureTestStart(&t)) return;
+
+    CreateDirectoryA(TEST_START_FOLDER, NULL);
+
+    char path[MAX_PATH];
+    for (int n = 1; n < 1000; n++)   // suggest the first free "Test N.txt"
+    {
+        snprintf(path, sizeof(path), TEST_START_FOLDER "\\Test %d.txt", n);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) break;
+    }
+    memmove(path, path + strlen(TEST_START_FOLDER "\\"), strlen(path + strlen(TEST_START_FOLDER "\\")) + 1);
+
+    if (testStartSaveDialog(hWnd, TEST_START_FOLDER, path, MAX_PATH))
+    {
+        if (saveTestStart(path, &t))
+        {
+            // Reset now goes back to exactly what was saved.
+            simulationStartSnapshot = t.scene;
+            haveSimulationStartSnapshot = TRUE;
+            showTestStartToast("START SAVED (Reset returns here)", path);
+            printf("[TestStart] Saved: %s\n", path);
+        }
+        else
+            MessageBoxW(hWnd, L"The file could not be written.", L"Save Start", MB_OK | MB_ICONWARNING);
+    }
+    freeTestStart(&t);
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+static void loadTestStartFile(HWND hWnd, const char* path)
+{
+    TestStart t;
+    t.scene = app.robotScene;   // the other two robots stay as they are
+    if (!loadTestStart(path, &t))
+    {
+        MessageBoxW(hWnd, L"This file is not a complete test start, nothing was changed.", L"Load Start", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    // Loading replaces the drawing and the robot, so keep what's there now as
+    // a test start of its own. Skipped when that backup is the file being
+    // loaded (it has been read completely already, but must survive).
+    const char* name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    if (canvas.strokeCount > 0 && _stricmp(name, strrchr(TEST_START_BACKUP, '\\') + 1) != 0)
+    {
+        TestStart old;
+        if (captureTestStart(&old))
+        {
+            CreateDirectoryA(TEST_START_FOLDER, NULL);
+            BOOL saved = saveTestStart(TEST_START_BACKUP, &old);
+            freeTestStart(&old);
+            if (!saved && MessageBoxW(hWnd, L"The current drawing could not be backed up first. Load anyway and lose it?",
+                                      L"Load Start", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            {
+                freeTestStart(&t);
+                return;
+            }
+        }
+    }
+
+    // Stop whatever is still running, the loaded start waits at rest.
+    if (gaitActive) ToggleGait(hWnd);
+    gaitToastStartTick = 0;
+    autoGravityActive = FALSE;
+    gravityToastStartTick = 0;
+    KillTimer(hWnd, AUTO_GRAVITY_TIMER_ID);
+    rockyKneeHoldE = rockyKneeHoldQ = FALSE;
+    KillTimer(hWnd, ROCKY_KNEE_HOLD_TIMER_ID);
+    semniJointHoldE = semniJointHoldQ = FALSE;
+    KillTimer(hWnd, SEMNI_JOINT_HOLD_TIMER_ID);
+    resetSimulationRunState();
+
+    simTimeScale = t.slowMotion ? SIMULATION_SLOW_MOTION_SCALE : 1.0f;
+    if (hSlowMotionBtn)
+        SendMessage(hSlowMotionBtn, BM_SETCHECK, t.slowMotion ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    // Environment
+    ResetCanvas();
+    for (int s = 0; s < t.strokeCount; s++)
+    {
+        strokeStarts[s]    = t.strokeStart[s];
+        strokeThickness[s] = t.strokeWidth[s];
+        strokeColor[s]     = t.strokeCol[s];
+        strokeLayer[s]     = (DesignLayer)t.strokeLay[s];
+    }
+    memcpy(points, t.pts, sizeof(float) * (size_t)t.pointCount);
+    canvas.strokeCount = t.strokeCount;
+    canvas.pointCount = t.pointCount;
+    SetTraceSettingsUI(t.arcLineBias, t.spurPruning);
+    saveEnvironmentAutosave();
+
+    // Robot
+    app.robotScene = t.scene;
+    showRobotSceneOnPanel(&app, t.robotScale);
+    simulationStartSnapshot = app.robotScene;
+    haveSimulationStartSnapshot = TRUE;
+    simHoveredJoint = -1;
+
+    // Collision data, same as on entering Simulation
+    {
+        BOOL savedSuppress = gSuppressTraceDebugPrints;
+        gSuppressTraceDebugPrints = TRUE;
+        RunTracePipeline();
+        gSuppressTraceDebugPrints = savedSuppress;
+    }
+    SetComparisonModeUI(TRUE);
+    centerSimulationViewOnRobot();
+
+    showTestStartToast("START LOADED (Shift+G to run, Reset to repeat)", path);
+    printf("[TestStart] Loaded: %s\n", path);
+
+    BOOL sameWindow = (t.windowWidth == glWindowWidth && t.windowHeight == glWindowHeight);
+    int savedW = t.windowWidth, savedH = t.windowHeight;
+    freeTestStart(&t);
+    InvalidateRect(hWnd, NULL, FALSE);
+
+    // The environment is traced from a raster as big as the window, so
+    // another size can fit the lines a hair differently.
+    if (!sameWindow)
+    {
+        wchar_t msg[300];
+        wsprintf(msg, L"This start was saved with a window of %d x %d, now it is %d x %d.\n\n"
+                      L"The environment can be traced slightly differently at another size. "
+                      L"For an identical run, use the same window size and load the start again.",
+                 savedW, savedH, glWindowWidth, glWindowHeight);
+        MessageBoxW(hWnd, msg, L"Load Start", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+static void loadTestStartIntoSimulation(HWND hWnd)
+{
+    char path[MAX_PATH];
+    if (testStartOpenDialog(hWnd, TEST_START_FOLDER, path, MAX_PATH))
+        loadTestStartFile(hWnd, path);
+}
+
 LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch(msg)
@@ -8711,6 +9072,16 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             10, 44, 120, 28, hWnd, (HMENU)ID_SLOW_MOTION,
                             GetModuleHandle(NULL), NULL);
         SendMessage(hSlowMotionBtn, BM_SETCHECK, BST_CHECKED, 0); // on by default, matching simTimeScale's initial value
+
+        // Save Start / Load Start -- below Slow Motion, same style as Reset.
+        hSaveStartBtn = CreateWindowEx(0, L"BUTTON", L"Save Start...",
+                            WS_CHILD | BS_PUSHBUTTON,
+                            10, 78, 120, 28, hWnd, (HMENU)ID_SAVE_TEST_START,
+                            GetModuleHandle(NULL), NULL);
+        hLoadStartBtn = CreateWindowEx(0, L"BUTTON", L"Load Start...",
+                            WS_CHILD | BS_PUSHBUTTON,
+                            10, 112, 120, 28, hWnd, (HMENU)ID_LOAD_TEST_START,
+                            GetModuleHandle(NULL), NULL);
 
         // "Probe 2 Settle" toggle button (top-right) removed by request --
         // same approach as the Walk button just below: hProbe2ToggleBtn is
@@ -8868,9 +9239,10 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         // NEW: shift-line dwell-to-snap. If the cursor has been basically
         // stationary for SHIFT_HOLD_SNAP_MS while drawing a Shift-line, and
-        // its raw angle from the line's start point is close to horizontal,
-        // vertical, or a 45/135-degree diagonal, lock the line to that exact
-        // angle. Has to live here (not WM_MOUSEMOVE) because a genuinely
+        // its raw angle from the line's start point is close to a multiple
+        // of 30 or 45 degrees (0/30/45/60/90/...), lock the line to that exact
+        // angle; at any other angle, lock it to the nearest whole degree, so
+        // 60.1 or 59.9 becomes exactly 60. Has to live here (not WM_MOUSEMOVE) because a genuinely
         // still cursor produces no WM_MOUSEMOVE messages at all - this timer
         // tick, which already runs every 16ms for the UI hot-zone check
         // below, is what actually notices the elapsed time.
@@ -8897,14 +9269,19 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 if (len > 1e-4f)
                 {
                     float deg = atan2f(relY, relX) * (180.0f / 3.14159265f);
+                    // Preferred angles: multiples of 30 and of 45 (0, 30,
+                    // 45, 60, 90, 120, 135, 150, 180) -- whichever is closer.
+                    float nearest30 = roundf(deg / 30.0f) * 30.0f;
                     float nearest45 = roundf(deg / 45.0f) * 45.0f;
-                    float diff = fabsf(deg - nearest45);
+                    float nearest = (fabsf(deg - nearest30) < fabsf(deg - nearest45)) ? nearest30 : nearest45;
+                    float diff = fabsf(deg - nearest);
 
-                    if (diff <= SHIFT_HOLD_TOLERANCE_DEG)
-                    {
-                        shiftHoldSnapped      = TRUE;
-                        shiftHoldSnapAngleRad = nearest45 * (3.14159265f / 180.0f);
-                    }
+                    float snapDeg = (diff <= SHIFT_HOLD_TOLERANCE_DEG)
+                        ? nearest
+                        : roundf(deg / SHIFT_HOLD_FINE_STEP_DEG) * SHIFT_HOLD_FINE_STEP_DEG;
+
+                    shiftHoldSnapped      = TRUE;
+                    shiftHoldSnapAngleRad = snapDeg * (3.14159265f / 180.0f);
                 }
             }
 
@@ -9208,12 +9585,6 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
     case WM_KEYDOWN:
-        // Display-only settle smoothing: a key in Simulation may move the
-        // robot directly (arrows, Q/E, ...) -- show that at once instead of
-        // easing into it. Shift+G and bare modifiers don't move it.
-        if (appMode == APP_MODE_SIMULATION && wParam != 'G'
-            && wParam != VK_SHIFT && wParam != VK_CONTROL && wParam != VK_MENU)
-            dispSmoothValid = FALSE;
         // Ctrl+Z = Undo last stroke (same as the Environment panel's Undo button).
         if (wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)
             && appMode == APP_MODE_DESIGN && designLayer == LAYER_ENVIRONMENT)
@@ -10392,11 +10763,10 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	            // was just IN, not the one it's being reset back to --
 	            // without clearing this, a robot reset mid-fall would snap
 	            // back to its starting pose and then immediately keep
-	            // falling at its old speed, which reads as the reset not
-	            // having really happened.
-	            autoGravityVelocity = 0.0f;
+	            // falling at its old speed. Every run from here also has to
+	            // start from the same state to come out the same.
+	            resetSimulationRunState();
 
-	            dispSmoothValid = FALSE; // display-only settle smoothing: show the reset pose at once
 	            SIM_LOG("[RESET] robot restored to its Simulation-start pose (kind=%d)\n", app.robotScene.activeKind);
 	        }
 
@@ -10407,19 +10777,20 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	        // and environment projections, so centering the robot means
 	        // panFrac = robotPoint / robotHalfExtent at the new (1.0) zoom --
 	        // same half-extent math robotPointToEnvWorld uses.
-	        simCameraReset();
-	        if (glWindowWidth > 0 && glWindowHeight > 0)
-	        {
-	            float aspect = (float)glWindowWidth / (float)glWindowHeight;
-	            float robotHalfY = ROBOT_VIEW_HALF_EXTENT / (simCameraGetZoom() * graphicsGetRobotScale());
-	            float robotHalfX = robotHalfY * aspect;
-	            PointF robotCenter = computeSimulationMassCenterWorld(&app);
-	            if (robotHalfX > 0.0f && robotHalfY > 0.0f)
-	                simCameraSetPanFraction(robotCenter.x / robotHalfX, robotCenter.y / robotHalfY);
-	        }
+	        centerSimulationViewOnRobot();
 	        InvalidateRect(hWnd, NULL, FALSE);
 
 	        // Same reasoning as ID_SLOW_MOTION's SetFocus just above.
+	        SetFocus(hWnd);
+	    }
+	    else if (LOWORD(wParam) == ID_SAVE_TEST_START && appMode == APP_MODE_SIMULATION)
+	    {
+	        saveTestStartFromSimulation(hWnd);
+	        SetFocus(hWnd);
+	    }
+	    else if (LOWORD(wParam) == ID_LOAD_TEST_START && appMode == APP_MODE_SIMULATION)
+	    {
+	        loadTestStartIntoSimulation(hWnd);
 	        SetFocus(hWnd);
 	    }
 	    else if (LOWORD(wParam) == ID_LAYER_ROBOT || LOWORD(wParam) == ID_LAYER_ENVIRONMENT || LOWORD(wParam) == ID_MODE_SIMULATION)
@@ -10710,6 +11081,7 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	            EnableMenuItem(hViewMenuForLogs, ID_TOGGLE_SIM_LOG, logItemState);
 	            EnableMenuItem(hViewMenuForLogs, ID_TOGGLE_FPS_LOG, logItemState);
 	            EnableMenuItem(hViewMenuForLogs, ID_TOGGLE_SHOW_FPS, logItemState); // Show FPS: Simulation only too
+	            EnableMenuItem(hViewMenuForLogs, ID_TOGGLE_SMOOTH_MOTION, logItemState);
 	        }
 
 	        logModeIfChanged(); // "[Mode] Switched to: Robot / Environment / Simulation"
@@ -10766,6 +11138,10 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	        {
 	            ShowWindow(hResetBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
 	        }
+	        if (hSaveStartBtn)
+	            ShowWindow(hSaveStartBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
+	        if (hLoadStartBtn)
+	            ShowWindow(hLoadStartBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
 
 	        // Probe 2 toggle -- same show/hide-on-mode-switch treatment as
 	        // Slow Motion above. Leaving Simulation also resets it back to
@@ -11122,6 +11498,14 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	        HMENU hViewMenu = GetSubMenu(hMenuBar, 2);
 	        CheckMenuItem(hViewMenu, ID_TOGGLE_SHOW_FPS, MF_BYCOMMAND | (showFpsOverlay ? MF_CHECKED : MF_UNCHECKED));
 
+	        InvalidateRect(hWnd, NULL, FALSE);
+	    }
+	    else if (LOWORD(wParam) == ID_TOGGLE_SMOOTH_MOTION)
+	    {
+	        // View > Smooth Motion -- only changes how the motion is drawn.
+	        smoothMotionEnabled = !smoothMotionEnabled;
+	        CheckMenuItem(GetSubMenu(GetMenu(hWnd), 2), ID_TOGGLE_SMOOTH_MOTION,
+	                      MF_BYCOMMAND | (smoothMotionEnabled ? MF_CHECKED : MF_UNCHECKED));
 	        InvalidateRect(hWnd, NULL, FALSE);
 	    }
 	    else if (LOWORD(wParam) == ID_TOGGLE_SIM_LOG || LOWORD(wParam) == ID_TOGGLE_FPS_LOG)

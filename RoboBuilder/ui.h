@@ -25,3 +25,7 @@ void SetComparisonModeUI(BOOL on);
 // Programmatically sets View Segments on/off, checkbox included (see
 // SetComparisonModeUI). Used by Undo to switch the overlays off.
 void SetViewSegmentsUI(BOOL on);
+
+// Sets the two trace settings (Arcs/Lines slider, "Spur pruning" checkbox)
+// and their controls. Doesn't re-trace. Used by Simulation's Load Start.
+void SetTraceSettingsUI(float arcLineBias, BOOL spurPruning);
