@@ -2894,6 +2894,14 @@ static int rockyBodyReversalBlockedStreak = 0;
 // where nothing else is driving kneeAngle and Probe 2 is safe to run.
 static BOOL rockyKneeSettleSuppressed = FALSE;
 
+// Set by E/Q while Auto Gravity is on (see driveRockyKnee): the motor keeps
+// the knee at its angle, so Probe 2 must not swing it. Cleared by Reset.
+static BOOL rockyMotorHold = FALSE;
+static BOOL settleJointsHeld(void)
+{
+    return rockyKneeSettleSuppressed || (rockyMotorHold && app.robotScene.activeKind == ROBOT_KIND_ROCKY);
+}
+
 
 // Same idea as rockyLegContactPoints above -- finds the CLOSEST and
 // SECOND-CLOSEST candidate points to the environment -- but the pool now
@@ -3698,7 +3706,7 @@ static void measureLegSwing(int j, float step, const LegSelfSnapshot* snap, floa
 // to get Probe 2 to look again.
 static BOOL passiveJointSwingWouldMove(void)
 {
-    if (!settleSupportedKind() || settleLegHidden())
+    if (!settleSupportedKind() || settleLegHidden() || settleJointsHeld())
         return FALSE;
     LegSelfSnapshot snap;
     takeLegSelfSnapshot(&snap);
@@ -4164,7 +4172,7 @@ static void advanceRockySettle(void)
     // (see allowLegReach just below): the gravity swing criterion is safe
     // with the leg resting, and is exactly what a resting knee needs to let
     // the rest of the leg fall.
-    if (!legHidden && !rockyKneeSettleSuppressed && rockyProbe2Enabled && (*jointStep) >= SIMULATION_LEG_SETTLE_MIN_STEP_DEG)
+    if (!legHidden && !settleJointsHeld() && rockyProbe2Enabled && (*jointStep) >= SIMULATION_LEG_SETTLE_MIN_STEP_DEG)
     {
         float baseKneeAngle = (*joint);
         float bestDrop = 0.0f;
@@ -5464,7 +5472,7 @@ static void advanceRockySettle(void)
     // probes completely silent forever -- no further [SETTLE] lines, no
     // [SETTLE] converged line either -- instead of cleanly recognizing
     // this as the resting pose the way it was clearly meant to.
-    if ((legHidden || rockyKneeSettleSuppressed || !rockyProbe2Enabled || settleAllJointStepsBelow(SIMULATION_LEG_SETTLE_MIN_STEP_DEG))
+    if ((legHidden || settleJointsHeld() || !rockyProbe2Enabled || settleAllJointStepsBelow(SIMULATION_LEG_SETTLE_MIN_STEP_DEG))
         && rockyBodySettleStep < SIMULATION_LEG_SETTLE_MIN_STEP_DEG
         && !rockyBodyReversalGuardBlockedThisTick)
     {
@@ -5550,7 +5558,7 @@ static void advanceRockySettle(void)
                (*settleJointPtr(0)), (*bodyAngle));
     }
     else if (rockyBodyReversalGuardBlockedThisTick
-             && (legHidden || rockyKneeSettleSuppressed || !rockyProbe2Enabled || settleAllJointStepsBelow(SIMULATION_LEG_SETTLE_MIN_STEP_DEG))
+             && (legHidden || settleJointsHeld() || !rockyProbe2Enabled || settleAllJointStepsBelow(SIMULATION_LEG_SETTLE_MIN_STEP_DEG))
              && rockyBodySettleStep < SIMULATION_LEG_SETTLE_MIN_STEP_DEG)
     {
         // Every OTHER condition for convergence was true this tick (knee
@@ -6722,6 +6730,180 @@ static void ToggleGait(HWND hWnd)
 // still applies exactly one discrete SIMULATION_JOINT_ROTATE_STEP_DEG nudge
 // on the initial (non-auto-repeat) press only, so a plain tap's feel is
 // completely unchanged -- this only ever runs for a genuine hold.
+// ---- Rocky's knee motor (E/Q while Auto Gravity is on and he is standing on
+// something) ----
+//
+// The old E/Q only turned the leg and, if that pushed it into the ground,
+// lifted the whole robot straight up. Now:
+//   1. The ground contact that carries the most weight (the one closest to
+//      being under the centre of mass) grips; the next one if that can't work. If it's on the leg, the leg
+//      stays where it is and the motor turns the BODY about the knee; if it's
+//      on the body, the body stays and the leg turns.
+//   2. If the new shape no longer fits above the ground, the robot tips about
+//      the gripping contact just far enough to fit -- he pushes himself up.
+//   3. With the knee held he is one rigid piece, so he also tips DOWN about
+//      that contact until something else touches again.
+// A step that fits nowhere isn't made (the motor is blocked).
+// rockyMotorHold keeps the knee at its angle afterwards, like a geared motor:
+// Probe 2 leaves it alone until Reset. Probe 1 (toppling) still runs.
+typedef struct { PointF pivot; BOOL onLeg; float dist; } MotorGrip;
+#define MOTOR_MAX_GRIPS (2 + NUM_ROCKY_RECT_SEGMENTS)
+
+// Keeps the list sorted: most loaded contact (closest to the centre of mass) first.
+static void addMotorGrip(MotorGrip* grips, int* count, PointF pivot, BOOL onLeg, float comX)
+{
+    MotorGrip g = { pivot, onLeg, fabsf(pivot.x - comX) };
+    int i = (*count)++;
+    for (; i > 0 && grips[i - 1].dist > g.dist; i--) grips[i] = grips[i - 1];
+    grips[i] = g;
+}
+
+static int rockyFindMotorGrips(MotorGrip* grips)
+{
+    const Rocky* r = &app.robotScene.rocky;
+    float touching = robotLengthToEnvWorld(SIMULATION_MOTOR_CONTACT_TOL);
+    float comX = settleMassCenter().x;
+    int count = 0;
+
+    RockyLegContact leg[2];
+    rockyLegContactPoints(r, &leg[0], &leg[1]);
+    for (int i = 0; i < 2; i++)
+        if (leg[i].clearance < touching)
+            addMotorGrip(grips, &count, leg[i].world, TRUE, comX);
+
+    if (!r->bodyHidden)
+    {
+        RockyEdgeSegment edges[NUM_ROCKY_RECT_SEGMENTS];
+        computeRockyRectSegments(*r, edges);
+        for (int e = 0; e < NUM_ROCKY_RECT_SEGMENTS; e++)
+        {
+            float x, y;
+            robotPointToEnvWorld(edges[e].start.x, edges[e].start.y, &x, &y);
+            if (nearestEnvDistance(x, y) - simEnvLineHalfWidthWorld() < touching)
+                addMotorGrip(grips, &count, edges[e].start, FALSE, comX);
+        }
+    }
+    return count;
+}
+
+// TRUE if the pose is clear of the ground, allowing a tiny lift (rounding,
+// or an arc rolling over its contact point); the lift is applied.
+static BOOL motorPoseFits(void)
+{
+    if (!robotCollidesWithEnvironment()) return TRUE;
+    float lo = 0.0f, hi = SIMULATION_MOTOR_MAX_LIFT;
+    translateActiveRobot(0.0f, hi);
+    BOOL blocked = robotCollidesWithEnvironment();
+    translateActiveRobot(0.0f, -hi);
+    if (blocked) return FALSE;
+    for (int i = 0; i < 8; i++)
+    {
+        float mid = (lo + hi) * 0.5f;
+        translateActiveRobot(0.0f, mid);
+        if (robotCollidesWithEnvironment()) lo = mid; else hi = mid;
+        translateActiveRobot(0.0f, -mid);
+    }
+    translateActiveRobot(0.0f, hi);
+    return TRUE;
+}
+
+// Turns "from" about the pivot by deg; TRUE if that pose fits.
+static BOOL motorTurn(const RobotScene* from, PointF pivot, float deg)
+{
+    app.robotScene = *from;
+    rotateActiveBodyAroundPivot(pivot, deg);
+    return motorPoseFits();
+}
+
+// One small motor step with this contact gripping. FALSE if that can't fit.
+static BOOL motorStepAbout(MotorGrip grip, float delta)
+{
+    if (grip.onLeg) applyBodySwing(0, -delta);     // leg stays, body turns about the knee
+    else app.robotScene.rocky.kneeAngle += delta;  // body stays, leg turns
+
+    RobotScene turned = app.robotScene;
+    if (!motorPoseFits())
+    {
+        // Tip about the grip until it fits: the side that needs the smaller turn
+        float best = 0.0f;
+        for (int side = -1; side <= 1; side += 2)
+        {
+            float lo = 0.0f, hi = SIMULATION_MOTOR_MAX_TIP_DEG;
+            if (!motorTurn(&turned, grip.pivot, side * hi)) continue;
+            for (int i = 0; i < 12; i++)
+            {
+                float mid = (lo + hi) * 0.5f;
+                if (motorTurn(&turned, grip.pivot, side * mid)) hi = mid; else lo = mid;
+            }
+            if (best == 0.0f || hi < fabsf(best)) best = side * hi;
+        }
+        if (best == 0.0f) return FALSE;
+        motorTurn(&turned, grip.pivot, best);
+        return TRUE;
+    }
+
+    // Fits: tip down towards the centre of mass until something touches
+    RobotScene fits = app.robotScene;
+    PointF com = settleMassCenter();
+    float down = (com.x > grip.pivot.x) ? -1.0f : 1.0f;
+    float lo = 0.0f, hi = SIMULATION_MOTOR_FOLLOW * fabsf(delta);
+    if (motorTurn(&fits, grip.pivot, down * hi)) lo = hi;
+    else
+        for (int i = 0; i < 12; i++)
+        {
+            float mid = (lo + hi) * 0.5f;
+            if (motorTurn(&fits, grip.pivot, down * mid)) lo = mid; else hi = mid;
+        }
+    if (lo == 0.0f || !motorTurn(&fits, grip.pivot, down * lo) || settleMassCenter().y > com.y)
+        app.robotScene = fits;
+    return TRUE;
+}
+
+// One small motor step. FALSE if the motor is blocked.
+static BOOL rockyMotorStep(float delta)
+{
+    MotorGrip grips[MOTOR_MAX_GRIPS];
+    int count = rockyFindMotorGrips(grips);
+    RobotScene before = app.robotScene;
+
+    for (int i = 0; i < count; i++)
+    {
+        if (motorStepAbout(grips[i], delta)) return TRUE;
+        app.robotScene = before;
+    }
+    if (count == 0)
+    {
+        app.robotScene.rocky.kneeAngle += delta;   // in the air: only the leg turns
+        if (motorPoseFits()) return TRUE;
+        app.robotScene = before;
+    }
+    return FALSE;
+}
+
+// Turns Rocky's knee by delta (E/Q press or hold).
+static void driveRockyKnee(HWND hWnd, float delta)
+{
+#if SIMULATION_ROCKY_KNEE_MOTOR
+    if (autoGravityActive)
+    {
+        rockyMotorHold = TRUE;
+        if (!robotCollidesWithEnvironment() || motorPoseFits())
+        {
+            BOOL savedSuppress = gSuppressGravityDebug;
+            gSuppressGravityDebug = TRUE;
+            int steps = (int)ceilf(fabsf(delta) / SIMULATION_MOTOR_STEP_DEG);
+            for (int i = 0; i < steps; i++)
+                if (!rockyMotorStep(delta / (float)steps)) break;
+            gSuppressGravityDebug = savedSuppress;
+            return;
+        }
+    }
+#endif
+    // Posing with gravity off (or already stuck in the ground): as before
+    app.robotScene.rocky.kneeAngle += delta;
+    resolveUpwardIfPenetrating(hWnd, SIMULATION_SLOPE_CORRECTION_MAX);
+}
+
 static void advanceRockyKneeHold(HWND hWnd)
 {
     if (appMode != APP_MODE_SIMULATION || app.robotScene.activeKind != ROBOT_KIND_ROCKY) return;
@@ -6745,10 +6927,7 @@ static void advanceRockyKneeHold(HWND hWnd)
     int dir = (rockyKneeHoldQ ? 1 : 0) + (rockyKneeHoldE ? -1 : 0);
     if (dir != 0)
     {
-        Rocky* r = &app.robotScene.rocky;
-        r->kneeAngle += (float)dir * SIMULATION_JOINT_ROTATE_RATE_DEG_PER_MS * (float)elapsed;
-
-        resolveUpwardIfPenetrating(hWnd, SIMULATION_SLOPE_CORRECTION_MAX);
+        driveRockyKnee(hWnd, (float)dir * SIMULATION_JOINT_ROTATE_RATE_DEG_PER_MS * (float)elapsed);
     }
 
     // Same periodic settle re-arm WM_KEYDOWN's own E/Q auto-repeat case
@@ -8814,6 +8993,7 @@ static void resetSimulationRunState(void)
     rockyToppleLastPivotCategory = 0;
     rockyBodyReversalBlockedStreak = 0;
     rockyKneeSettleSuppressed = FALSE;
+    rockyMotorHold = FALSE;
 }
 
 // 100% zoom, centered on the robot's center of mass. The camera stores pan
@@ -9831,11 +10011,8 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             }
 
-            Rocky* r = &app.robotScene.rocky;
             float step = (wParam == 'E') ? -SIMULATION_JOINT_ROTATE_STEP_DEG : SIMULATION_JOINT_ROTATE_STEP_DEG;
-            r->kneeAngle += step;
-
-            resolveUpwardIfPenetrating(hWnd, SIMULATION_SLOPE_CORRECTION_MAX);
+            driveRockyKnee(hWnd, step);
 
             // Starts (or, if somehow already running, just re-confirms)
             // the dedicated real-time-driven knee-hold timer -- see its

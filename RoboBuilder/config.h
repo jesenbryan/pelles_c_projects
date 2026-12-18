@@ -751,6 +751,15 @@
 // huge knee jump the next time it finally runs.
 #define SIMULATION_JOINT_ROTATE_HOLD_MAX_DT_MS 100
 
+// Rocky's knee motor (canvas.c driveRockyKnee): 1 = the loaded contact grips,
+// the body reacts and the knee holds its angle; 0 = old E/Q.
+#define SIMULATION_ROCKY_KNEE_MOTOR 1
+#define SIMULATION_MOTOR_STEP_DEG    0.5f    // the drive is cut into steps of at most this
+#define SIMULATION_MOTOR_CONTACT_TOL 0.01f   // robot units: closer than this counts as touching
+#define SIMULATION_MOTOR_MAX_LIFT    0.002f  // robot units: tiny lift allowed to clear rounding
+#define SIMULATION_MOTOR_MAX_TIP_DEG 5.0f    // largest tip per step to fit above the ground
+#define SIMULATION_MOTOR_FOLLOW      2.0f    // tips down at most this many times the motor step
+
 // E/Q's "glide over an obstruction" behavior (sweeping past a contact and
 // jumping to clear ground on the far side) was removed by explicit
 // request -- the foot was technically still passing through solid ground
