@@ -9379,6 +9379,9 @@ static const RobotScene* poseMapHoverScene(void)
     return NULL;
 }
 
+extern BOOL livePlotsEnabled;
+static void plotPanelRect(float* px, float* py, float* pw, float* ph);
+
 // Panel: two colour strips over the knee angle (-180 .. +180 deg) and a legend.
 static void poseMapDrawHud(void)
 {
@@ -9397,6 +9400,9 @@ static void poseMapDrawHud(void)
     float x = (float)uiTextLeft();
     float labelW = compact ? 46.0f : 70.0f;
     float w = (float)W - x - (compact ? 90.0f : 180.0f);      // clear of the FPS readout
+    float lpx, lpy, lpw, lph;
+    plotPanelRect(&lpx, &lpy, &lpw, &lph);
+    if (livePlotsEnabled && w > lpx - x - (compact ? 50.0f : 90.0f)) w = lpx - x - (compact ? 50.0f : 90.0f);   // clear of Live Plots
     if (w > 900.0f) w = 900.0f;
     if (w < 240.0f) w = 240.0f;
     float cx0 = x + labelW, cx1 = x + w;
@@ -9482,25 +9488,17 @@ static void poseMapDrawHud(void)
 
     // ---- sensorimotor manifold chart: knee angle across, resting body angle up ----
     {
-        float right = (float)W - 20.0f;
-        float mx0, mx1, mtop, mh;
-        if (right - (cx1 + 80.0f) >= 380.0f)            // room on the right
-        {
-            mx1 = right;
-            mx0 = mx1 - 560.0f < cx1 + 80.0f ? cx1 + 80.0f : mx1 - 560.0f;
-            mtop = (float)(H - 90 - 2 * lh);
-        }
-        else                                             // below the strips
-        {
-            mx0 = x + 50.0f;
-            mx1 = mx0 + 520.0f > cx1 ? cx1 : mx0 + 520.0f;
-            mtop = ly - 3.0f * lh - 6.0f;
-        }
-        mh = (mx1 - mx0) * 0.62f;
+        // fixed place: bottom right (Live Plots is top right, the strips top left)
+        float mx1 = (float)W - 20.0f;
+        float mx0 = mx1 - (compact ? 330.0f : 560.0f);
+        if (mx0 < (float)W * 0.42f) mx0 = (float)W * 0.42f;
+        float mbot = 60.0f + 2.2f * lh;                  // above the Pixel/Zoom readout
+        float roof = (livePlotsEnabled ? lpy : (float)(H - 84)) - 3.0f * lh - 16.0f;
+        float mh = (mx1 - mx0) * 0.62f;
         if (mh > 360.0f) mh = 360.0f;
-        if (mh > mtop - 90.0f) mh = mtop - 90.0f;
-        if (mh < 80.0f) mh = 80.0f;
-        float mbot = mtop - mh;
+        if (mbot + mh > roof) mh = roof - mbot;
+        if (mh < 60.0f) mh = 60.0f;
+        float mtop = mbot + mh;
         poseMap.mx0 = mx0; poseMap.mx1 = mx1; poseMap.my0 = mbot; poseMap.my1 = mtop;
 
         glColor4f(1.0f, 1.0f, 1.0f, 0.9f);
@@ -10313,7 +10311,24 @@ static void plotChart(float x, float y, float w, float h, float t0, float t1,
     glDisable(GL_SCISSOR_TEST);
 }
 
-// Panel in the bottom-right corner, screen pixels. Called near the end of
+// Live Plots panel, screen pixels (y up): always top right, in every mode,
+// so it never jumps; the maps keep clear of it.
+static void plotPanelRect(float* px, float* py, float* pw, float* ph)
+{
+    int W = glWindowWidth, H = glWindowHeight;
+    // Size follows the window: PLOT_PANEL_W_FRAC/H_FRAC of it, between the
+    // _MIN_ and the full PLOT_PANEL_W_PX/H_PX size.
+    float w = W * PLOT_PANEL_W_FRAC, h = H * PLOT_PANEL_H_FRAC;
+    if (w > PLOT_PANEL_W_PX) w = PLOT_PANEL_W_PX;
+    if (h > PLOT_PANEL_H_PX) h = PLOT_PANEL_H_PX;
+    if (w < PLOT_PANEL_MIN_W_PX) w = PLOT_PANEL_MIN_W_PX;
+    if (h < PLOT_PANEL_MIN_H_PX) h = PLOT_PANEL_MIN_H_PX;
+    *pw = w; *ph = h;
+    *px = W - w - 8.0f;
+    *py = H - 84.0f - h;                     // under the FPS readout
+}
+
+// Panel in the top-right corner, screen pixels. Called near the end of
 // the frame, so it is drawn over the scene.
 static void plotDraw(void)
 {
@@ -10322,13 +10337,8 @@ static void plotDraw(void)
     int W = glWindowWidth, H = glWindowHeight;
     // Size follows the window: PLOT_PANEL_W_FRAC/H_FRAC of it, between the
     // _MIN_ and the full PLOT_PANEL_W_PX/H_PX size.
-    float pw = W * PLOT_PANEL_W_FRAC, ph = H * PLOT_PANEL_H_FRAC;
-    if (pw > PLOT_PANEL_W_PX) pw = PLOT_PANEL_W_PX;
-    if (ph > PLOT_PANEL_H_PX) ph = PLOT_PANEL_H_PX;
-    if (pw < PLOT_PANEL_MIN_W_PX) pw = PLOT_PANEL_MIN_W_PX;
-    if (ph < PLOT_PANEL_MIN_H_PX) ph = PLOT_PANEL_MIN_H_PX;
-    float px = W - pw - 8.0f, py = 58.0f;    // clear of the Pixel/Zoom readout in the corner
-    if (stabMap.shown) py = H - 84.0f - ph;  // Stability Map: top right, so the dots along the ground stay clickable
+    float px, py, pw, ph;
+    plotPanelRect(&px, &py, &pw, &ph);
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
