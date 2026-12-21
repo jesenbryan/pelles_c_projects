@@ -1,0 +1,35 @@
+ROBOBUILDER_TEST_START=1
+robot=1
+robotScale=1
+arcLineBias=0.5
+spurPruning=1
+slowMotion=1
+window=784 541
+legHidden=0
+bodyHidden=0
+bodyX=-0.0582409985
+bodyY=-1.08023298
+bodyHalfWidth=0.699999988
+bodyHalfHeight=0.167350993
+kneeCircle.x=-0.633367002
+kneeCircle.y=-1.08655202
+kneeRadius=0.209999993
+footCircle.x=-0.633367002
+footCircle.y=-2.00977302
+footRadius=0.119999997
+shinArc1Angle=31.6654205
+shinArc2Angle=-127.524216
+angle=360
+kneeAngle=-277
+bodyWeight=0.5
+legWeight=0.5
+actualWeight=1
+strokes=2
+0 2 0 1
+4 2 0 1
+points=8
+-1.07208896 -0.293900013
+1.18299401 -0.293900013
+-0.931608021 0.205175996
+-0.121996 0.552680016
+END

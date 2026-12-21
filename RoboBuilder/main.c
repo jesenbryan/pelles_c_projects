@@ -72,6 +72,11 @@ static HMENU buildMainMenu(void)
     HMENU hFileMenu = CreatePopupMenu();
     AppendMenu(hFileMenu, MF_STRING, ID_UPLOAD, L"Upload Image...");
     AppendMenu(hFileMenu, MF_STRING, ID_SAVE, L"Save...");
+    // Simulation test starts (were buttons; canvas.c greys them outside
+    // Simulation on WM_INITMENUPOPUP).
+    AppendMenu(hFileMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenu(hFileMenu, MF_STRING | MF_GRAYED, ID_SAVE_TEST_START, L"Save Start...");
+    AppendMenu(hFileMenu, MF_STRING | MF_GRAYED, ID_LOAD_TEST_START, L"Load Start...");
     AppendMenu(hMenuBar, MF_POPUP, (UINT_PTR)hFileMenu, L"&File");
 
     HMENU hDesignMenu = CreatePopupMenu();
@@ -131,6 +136,18 @@ static HMENU buildMainMenu(void)
     // (Robot / Environment / Simulation) -- see canvas.c's ID_DEBUG_LOG_MENU.
     AppendMenu(hViewMenu, MF_SEPARATOR, 0, NULL);
     AppendMenu(hViewMenu, MF_STRING, ID_DEBUG_LOG_MENU, L"Print Debug Log");
+    // Record button's format (canvas.c recordStart): unchecked = animated GIF.
+    AppendMenu(hViewMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenu(hViewMenu, MF_STRING | MF_UNCHECKED, ID_RECORD_PNG, L"Record as PNG Image Sequence");
+    // Simulation toggles that used to be buttons (canvas.c keeps their
+    // hidden buttons as the on/off state and sets these checkmarks and
+    // greying on WM_INITMENUPOPUP). Appended at the end: the fixed
+    // GetSubMenu(hMenuBar, 2) lookups are unaffected.
+    AppendMenu(hViewMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenu(hViewMenu, MF_STRING | MF_CHECKED | MF_GRAYED, ID_SLOW_MOTION, L"Slow Motion");
+    AppendMenu(hViewMenu, MF_STRING | MF_CHECKED | MF_GRAYED, ID_LIVE_PLOTS, L"Live Plots");
+    AppendMenu(hViewMenu, MF_STRING | MF_UNCHECKED | MF_GRAYED, ID_COMPARE_ROBOTS, L"Compare Robots (Rocky, Semni, Stilo)");
+    AppendMenu(hViewMenu, MF_STRING | MF_UNCHECKED | MF_GRAYED, ID_POSE_MAP, L"Resting Pose Map (Rocky: knee angle)");
     AppendMenu(hMenuBar, MF_POPUP, (UINT_PTR)hViewMenu, L"&View");
 
     HMENU hHelpMenu = CreatePopupMenu();
@@ -204,6 +221,9 @@ LRESULT CALLBACK WndProcShared(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         WndProcGL(hwnd, msg, wParam, lParam);
         handleInput(hwnd, msg, wParam, lParam, &app);
         return 0;
+
+    case WM_INITMENUPOPUP:   // canvas.c sets the Simulation menu items' checkmarks / greying
+        return WndProcGL(hwnd, msg, wParam, lParam);
 
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE && editorModeState.currentMode == EDITOR_MODE_SEMNI)

@@ -37,6 +37,12 @@
 #define ID_SAVE_TEST_START   26   // Simulation: save robot + environment as a repeatable test start
 #define ID_LOAD_TEST_START   27   // Simulation: load one again
 #define ID_TOGGLE_SMOOTH_MOTION 28 // View > Smooth Motion (Simulation, display only)
+#define ID_LIVE_PLOTS        29   // Simulation: "Live Plots" toggle (joint angles + centre of mass height)
+#define ID_RECORD            30   // Simulation: "Record" toggle (GIF / PNG sequence into Recordings\)
+#define ID_RECORD_PNG        31   // View > Record as PNG Image Sequence
+#define ID_STABILITY_MAP     32   // Simulation: "Stability Map" toggle (drop the robot along the environment)
+#define ID_COMPARE_ROBOTS    33   // Simulation: "Compare Robots" toggle (Rocky, Semni, Stilo side by side)
+#define ID_POSE_MAP          34   // View > Resting Pose Map (Rocky: knee angle -> resting posture)
 
 // Author credit -- shown in Help > About RoboBuilder.
 #define APP_AUTHOR_NAME L"Jesen Bryan"

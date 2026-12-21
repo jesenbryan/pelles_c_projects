@@ -9,6 +9,12 @@
 void platformInitConsole(void)
 {
     AllocConsole();
+    // Start the console window minimized (it keeps the log; click it in the
+    // taskbar to see it). SW_SHOWMINNOACTIVE: no focus taken from the app.
+    {
+        HWND con = GetConsoleWindow();
+        if (con) ShowWindow(con, SW_SHOWMINNOACTIVE);
+    }
 
     if (!freopen("CONOUT$", "w", stdout))
     {

@@ -17,6 +17,7 @@
 #include "file_dialogs.h" // For testStartSaveDialog/testStartOpenDialog -- Save Start / Load Start
 #include "geometry.h"     // For gArcLineBias -- stored in a test start
 #include "debug.h"        // For ClearConsoleLog -- Simulation's Reset button (ID_RESET_ROBOT below)
+#include "bmp_export.h"   // For gifOpen/pngWriteRGB -- Simulation's Record button
 #include <math.h>
 #include <windowsx.h>  // GET_X_LPARAM/GET_Y_LPARAM: SIGNED mouse coords (negative when a captured drag leaves the window)
 #include <string.h>
@@ -6245,9 +6246,137 @@ static DWORD rockyEQHoldLastReviveTick = 0;
 static DWORD autoGravityPendingMs = 0;     // elapsed time not simulated yet
 static int restingStepsSinceSwingCheck = 0;
 
+static void plotSample(float simMs);   // Live Plots, next to renderCombinedFrame
+
+// Real-world gravity (SIMULATION_GRAVITY_MPS2, 9.81 m/s^2), converted
+// into robot world units with the same mm-per-unit scale the "Size:
+// W x H mm" readout uses (MM_PER_WORLD_UNIT x the Robot Size slider) --
+// so the robot falls at its real physical speed for its displayed size.
+// Mass deliberately plays no part: without air resistance every object
+// falls the same way regardless of weight (weight still feeds the
+// exported masses and the mass-center position). 1 m/s^2 = 0.001
+// mm/ms^2, and 1 m/s = 1 mm/ms.
+static void autoGravityAccel(float* accelUnitsPerMs2, float* maxVelocity)
+{
+    float mmPerUnit = MM_PER_WORLD_UNIT * graphicsGetRobotScale();
+    if (mmPerUnit <= 0.0f) mmPerUnit = MM_PER_WORLD_UNIT;
+    *accelUnitsPerMs2 = (SIMULATION_GRAVITY_MPS2 * 0.001f) / mmPerUnit;
+    *maxVelocity = SIMULATION_AUTO_GRAVITY_MAX_VELOCITY_MPS / mmPerUnit;
+}
+
+// One Auto Gravity step of simElapsed simulated ms: finish an interrupted
+// settle batch, or fall (and settle once landed); then the passive swing
+// watch. Returns TRUE when the robot rests on something this step. Used by
+// advanceAutoGravity and by the headless runs (Stability Map, Compare
+// Robots), so both move the robot exactly the same way.
+static BOOL autoGravityStepOnce(HWND hWnd, float simElapsed, float accelUnitsPerMs2, float maxVelocity)
+{
+    BOOL landedThisTick = FALSE;
+
+    if (settleBatchPending && settlePoseUnchanged(&settleBatchPose))
+    {
+        // The last step's settle batch ran out of its time budget --
+        // finish it before the next gravity step. (If something else moved
+        // the robot in between, it's dropped and a normal step follows.)
+        runSettleBatch();
+        InvalidateRect(hWnd, NULL, FALSE);
+        landedThisTick = TRUE;
+    }
+    else
+    {
+        autoGravityVelocity += accelUnitsPerMs2 * simElapsed;
+        if (autoGravityVelocity > maxVelocity)
+            autoGravityVelocity = maxVelocity;
+
+        float step = autoGravityVelocity * simElapsed;
+
+        // A single velocity-scaled step here can be MUCH bigger than the
+        // plain G press's fixed SIMULATION_GRAVITY_STEP -- up to 100x, at the
+        // velocity/elapsed-time caps just above (SIMULATION_AUTO_GRAVITY_MAX_
+        // VELOCITY_PER_MS * SIMULATION_AUTO_GRAVITY_MAX_DT_MS) -- which is
+        // exactly what a real stall produces (a burst of WM_MOUSEWHEEL zoom
+        // events is a common real trigger: each one forces a synchronous
+        // UpdateWindow that can starve AUTO_GRAVITY_TIMER_ID for a while, so
+        // the next tick's catch-up elapsed time balloons toward its cap).
+        // applyGravityStep's own GRAVITY_CONTACT_SEARCH_ITERATIONS binary
+        // search only narrows the gap AFTER it already detected a collision
+        // at the far end of a step -- it does nothing for a step that's
+        // simply bigger than the ground line's own thickness, which can
+        // carry the robot from cleanly above a thin line to cleanly below it
+        // in one jump, with the end-of-step check reporting "not touching"
+        // because it's already through to the other side. That's tunneling,
+        // not a resting-precision problem, and no amount of searching WITHIN
+        // one oversized step can catch it. Splitting into a sequence of
+        // SIMULATION_GRAVITY_STEP-sized sub-steps -- the same size a plain G
+        // press already uses without this problem -- guarantees the
+        // environment gets tested at least once per that increment on the
+        // way down, so a thin line can never be skipped over unnoticed no
+        // matter how large the originally requested step was.
+        float remaining = step;
+
+        while (remaining > 0.0f)
+        {
+            float subStep = (remaining > SIMULATION_GRAVITY_STEP) ? SIMULATION_GRAVITY_STEP : remaining;
+            remaining -= subStep;
+
+            if (applyGravityStep(hWnd, subStep))
+            {
+                landedThisTick = TRUE;
+                break;
+            }
+        }
+    }
+
+    if (landedThisTick)
+        autoGravityVelocity = 0.0f; // landed -- next fall starts from rest
+
+    // Keep the passive joint swing (Probe 2) watching for as long as Auto
+    // Gravity is on. Once a settle converges, advanceRockySettle stops
+    // probing until something re-arms it -- a fresh landing, or an E/Q
+    // press (reviveRockyBodyProbeStepSizes). So a pose that became
+    // unbalanced without either of those (e.g. it had already converged
+    // before Auto Gravity was turned on) used to just sit there until the
+    // user tapped E or Q. Now: while Auto Gravity is on and the robot is
+    // resting with a converged settle, check every
+    // SIMULATION_PASSIVE_SWING_WATCH_MS whether the leg or the body could
+    // still swing down around a joint; if so, re-arm the settle exactly
+    // like a fresh landing does, and the probes take it from there.
+    // Rate-limited because each check is a handful of trial poses.
+    // Counted in simulation steps, not real time, so it always falls on the
+    // same step of a repeated run.
+    if (landedThisTick && rockySettleConverged && settleSupportedKind())
+    {
+        restingStepsSinceSwingCheck++;
+        if (restingStepsSinceSwingCheck * SIMULATION_AUTO_GRAVITY_STEP_MS >= SIMULATION_PASSIVE_SWING_WATCH_MS)
+        {
+            restingStepsSinceSwingCheck = 0;
+            if (passiveJointSwingWouldMove())
+            {
+                SIM_LOG("[SETTLE] Auto Gravity watch: the leg or body can still swing down around a joint -- re-arming the settle\n");
+                rockySettleConverged = FALSE;
+                rockyKneeSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
+                semniHipSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
+                rockyBodySettleStep = SIMULATION_BODY_SETTLE_STEP_DEG;
+                rockyBothProbesCommittedStreak = 0;
+                rockyKneeSettleGrowthStreak = 0;
+                rockyBodySettleGrowthStreak = 0;
+                rockyPivotSide = 0;
+                rockyBodyLastCommitDir = 0;
+                rockyToppleLastPivotCategory = 0;
+                rockyBodyReversalBlockedStreak = 0;
+            }
+        }
+    }
+
+    return landedThisTick;
+}
+
+static BOOL simJobActive(void);   // Stability Map / Compare Robots, next to renderCombinedFrame
+
 static void advanceAutoGravity(HWND hWnd)
 {
     if (!autoGravityActive || appMode != APP_MODE_SIMULATION) return;
+    if (simJobActive()) return;   // a headless run is using the simulation right now
 
     // While the user is manually dragging the robot, let THEM be the one
     // moving it -- silently skip stepping instead of fighting the drag
@@ -6279,118 +6408,15 @@ static void advanceAutoGravity(HWND hWnd)
     // down, defeating the whole point of the cap.
     float simElapsed = (float)SIMULATION_AUTO_GRAVITY_STEP_MS * simTimeScale;
 
-    // Real-world gravity (SIMULATION_GRAVITY_MPS2, 9.81 m/s^2), converted
-    // into robot world units with the same mm-per-unit scale the "Size:
-    // W x H mm" readout uses (MM_PER_WORLD_UNIT x the Robot Size slider) --
-    // so the robot falls at its real physical speed for its displayed size.
-    // Mass deliberately plays no part: without air resistance every object
-    // falls the same way regardless of weight (weight still feeds the
-    // exported masses and the mass-center position). 1 m/s^2 = 0.001
-    // mm/ms^2, and 1 m/s = 1 mm/ms.
-    float mmPerUnit = MM_PER_WORLD_UNIT * graphicsGetRobotScale();
-    if (mmPerUnit <= 0.0f) mmPerUnit = MM_PER_WORLD_UNIT;
-    float accelUnitsPerMs2 = (SIMULATION_GRAVITY_MPS2 * 0.001f) / mmPerUnit;
-    float maxVelocity = SIMULATION_AUTO_GRAVITY_MAX_VELOCITY_MPS / mmPerUnit;
+    float accelUnitsPerMs2, maxVelocity;
+    autoGravityAccel(&accelUnitsPerMs2, &maxVelocity);
 
     while (autoGravityPendingMs >= SIMULATION_AUTO_GRAVITY_STEP_MS)
     {
         autoGravityPendingMs -= SIMULATION_AUTO_GRAVITY_STEP_MS;
-        BOOL landedThisTick = FALSE;
+        BOOL landedThisTick = autoGravityStepOnce(hWnd, simElapsed, accelUnitsPerMs2, maxVelocity);
 
-        if (settleBatchPending && settlePoseUnchanged(&settleBatchPose))
-        {
-            // The last step's settle batch ran out of its time budget --
-            // finish it before the next gravity step. (If something else moved
-            // the robot in between, it's dropped and a normal step follows.)
-            runSettleBatch();
-            InvalidateRect(hWnd, NULL, FALSE);
-            landedThisTick = TRUE;
-        }
-        else
-        {
-            autoGravityVelocity += accelUnitsPerMs2 * simElapsed;
-            if (autoGravityVelocity > maxVelocity)
-                autoGravityVelocity = maxVelocity;
-
-            float step = autoGravityVelocity * simElapsed;
-
-            // A single velocity-scaled step here can be MUCH bigger than the
-            // plain G press's fixed SIMULATION_GRAVITY_STEP -- up to 100x, at the
-            // velocity/elapsed-time caps just above (SIMULATION_AUTO_GRAVITY_MAX_
-            // VELOCITY_PER_MS * SIMULATION_AUTO_GRAVITY_MAX_DT_MS) -- which is
-            // exactly what a real stall produces (a burst of WM_MOUSEWHEEL zoom
-            // events is a common real trigger: each one forces a synchronous
-            // UpdateWindow that can starve AUTO_GRAVITY_TIMER_ID for a while, so
-            // the next tick's catch-up elapsed time balloons toward its cap).
-            // applyGravityStep's own GRAVITY_CONTACT_SEARCH_ITERATIONS binary
-            // search only narrows the gap AFTER it already detected a collision
-            // at the far end of a step -- it does nothing for a step that's
-            // simply bigger than the ground line's own thickness, which can
-            // carry the robot from cleanly above a thin line to cleanly below it
-            // in one jump, with the end-of-step check reporting "not touching"
-            // because it's already through to the other side. That's tunneling,
-            // not a resting-precision problem, and no amount of searching WITHIN
-            // one oversized step can catch it. Splitting into a sequence of
-            // SIMULATION_GRAVITY_STEP-sized sub-steps -- the same size a plain G
-            // press already uses without this problem -- guarantees the
-            // environment gets tested at least once per that increment on the
-            // way down, so a thin line can never be skipped over unnoticed no
-            // matter how large the originally requested step was.
-            float remaining = step;
-
-            while (remaining > 0.0f)
-            {
-                float subStep = (remaining > SIMULATION_GRAVITY_STEP) ? SIMULATION_GRAVITY_STEP : remaining;
-                remaining -= subStep;
-
-                if (applyGravityStep(hWnd, subStep))
-                {
-                    landedThisTick = TRUE;
-                    break;
-                }
-            }
-        }
-
-        if (landedThisTick)
-            autoGravityVelocity = 0.0f; // landed -- next fall starts from rest
-
-        // Keep the passive joint swing (Probe 2) watching for as long as Auto
-        // Gravity is on. Once a settle converges, advanceRockySettle stops
-        // probing until something re-arms it -- a fresh landing, or an E/Q
-        // press (reviveRockyBodyProbeStepSizes). So a pose that became
-        // unbalanced without either of those (e.g. it had already converged
-        // before Auto Gravity was turned on) used to just sit there until the
-        // user tapped E or Q. Now: while Auto Gravity is on and the robot is
-        // resting with a converged settle, check every
-        // SIMULATION_PASSIVE_SWING_WATCH_MS whether the leg or the body could
-        // still swing down around a joint; if so, re-arm the settle exactly
-        // like a fresh landing does, and the probes take it from there.
-        // Rate-limited because each check is a handful of trial poses.
-        // Counted in simulation steps, not real time, so it always falls on the
-        // same step of a repeated run.
-        if (landedThisTick && rockySettleConverged && settleSupportedKind())
-        {
-            restingStepsSinceSwingCheck++;
-            if (restingStepsSinceSwingCheck * SIMULATION_AUTO_GRAVITY_STEP_MS >= SIMULATION_PASSIVE_SWING_WATCH_MS)
-            {
-                restingStepsSinceSwingCheck = 0;
-                if (passiveJointSwingWouldMove())
-                {
-                    SIM_LOG("[SETTLE] Auto Gravity watch: the leg or body can still swing down around a joint -- re-arming the settle\n");
-                    rockySettleConverged = FALSE;
-                    rockyKneeSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
-                    semniHipSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
-                    rockyBodySettleStep = SIMULATION_BODY_SETTLE_STEP_DEG;
-                    rockyBothProbesCommittedStreak = 0;
-                    rockyKneeSettleGrowthStreak = 0;
-                    rockyBodySettleGrowthStreak = 0;
-                    rockyPivotSide = 0;
-                    rockyBodyLastCommitDir = 0;
-                    rockyToppleLastPivotCategory = 0;
-                    rockyBodyReversalBlockedStreak = 0;
-                }
-            }
-        }
+        plotSample(simElapsed);   // Live Plots: one sample per simulation step
 
         // Resting: one step per call is enough, don't spend a slow frame's
         // backlog on several settle batches at once.
@@ -6448,6 +6474,7 @@ static void advancePostRotateSettle(HWND hWnd)
     // already being on) case of Auto Gravity being switched off again
     // while this was still mid-pass.
     if (!postRotateSettleActive || appMode != APP_MODE_SIMULATION || autoGravityActive) return;
+    if (simJobActive()) return;   // a headless run is using the simulation right now
 
     // Same reasoning as advanceAutoGravity's own check just above -- don't
     // fight a manual drag in progress.
@@ -7073,6 +7100,8 @@ static float fpsDisplayValue = 0.0f;
 // subsystem's own strokes/lines fading. Same "scale this alpha down"
 // pattern the file already uses for dimming the non-edited Robot/
 // Environment layer against each other (see strokeAlpha/ghostAlpha below).
+static int uiTextLeft(void);   // left edge for HUD text right of the buttons
+static BOOL canvasSkipHud = FALSE;   // TRUE while drawing a Compare Robots panel
 void canvasRenderFrame(float dimAmount)
 {
     float opacity = 1.0f - dimAmount;
@@ -7538,6 +7567,7 @@ void canvasRenderFrame(float dimAmount)
     }
 
     // --- BLINK-FREE UI TEXT DRAWING ---
+    if (canvasSkipHud) return;   // Compare Robots panel: scene only
     // ArcSpline, Semni, and Simulation each have their own independent zoom
     // (canvas.zoom / graphicsGetZoom() / simCameraGetZoom()), but only ONE
     // readout should be on screen at a time -- whichever mode the user is
@@ -8508,16 +8538,1899 @@ static void motionEnd(void)
     motionSwapped = FALSE;
 }
 
-static void renderCombinedFrameBody(void);
+// ---- Window-size scaling of the Simulation tools' overlays and buttons ----
+// uiScale() is 1.0 at UI_SCALE_REF_W x UI_SCALE_REF_H (config.h) or bigger and
+// shrinks with the window (not below UI_SCALE_MIN). Below UI_SMALL_FONT_BELOW
+// the overlays switch to a smaller font (uiSmallFontBase, 12 px).
+static GLuint uiSmallFontBase = 0;
+static HFONT uiSmallButtonFont = NULL;
+
+static float uiScale(void)
+{
+    float s = fminf((float)glWindowWidth / UI_SCALE_REF_W, (float)glWindowHeight / UI_SCALE_REF_H);
+    if (s > 1.0f) s = 1.0f;
+    if (s < UI_SCALE_MIN) s = UI_SCALE_MIN;
+    return s;
+}
+static BOOL uiSmall(void) { return uiSmallFontBase && uiScale() < UI_SMALL_FONT_BELOW; }
+static int uiLineH(void) { return uiSmall() ? 15 : 20; }   // text line spacing, pixels
+static int uiCharW(void) { return uiSmall() ? 6 : 8; }     // rough average glyph width, pixels
+
+// Simulation buttons (Reset ... Compare Robots), one column at the top left;
+// height and gaps follow uiScale(), a smaller font in a small window.
+static void simButtonGeometry(int* x, int* w, int* h, int* gap)
+{
+    float s = uiScale();
+    *x = 10;
+    *w = 130;   // same width always: it also covers the old status text under the column
+    *h = (int)(28.0f * s + 0.5f);
+    if (*h < 20) *h = 20;
+    if (*h > 28) *h = 28;
+    *gap = (*h >= 26) ? 6 : 3;
+}
+
+// Left edge for overlay text next to the button column, in pixels.
+static int uiTextLeft(void)
+{
+    int x, w, h, gap;
+    simButtonGeometry(&x, &w, &h, &gap);
+    return x + w + 16;
+}
+
+static void uiInitSmallFont(HDC dc)
+{
+    HFONT f = CreateFont(12, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    HFONT old = (HFONT)SelectObject(dc, f);
+    uiSmallFontBase = glGenLists(96);
+    wglUseFontBitmaps(dc, 32, 96, uiSmallFontBase);
+    SelectObject(dc, old);
+    DeleteObject(f);
+    uiSmallButtonFont = CreateFont(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                   CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+}
+
+// ---- Headless runs: Stability Map and Compare Robots ----
+// Both drop a robot somewhere on the environment and let the normal
+// simulation (autoGravityStepOnce: gravity, Probe 1 toppling, Probe 2 joint
+// swing, the swing watch) run until the robot rests. They run "headless":
+// in small time slices on their own timer, between the frames, with the
+// robot the user sees swapped back in for drawing. While a run is in
+// progress the live simulation waits (Auto Gravity pauses), and any key,
+// click into the canvas or other command cancels it. Every run starts from
+// resetSimulationRunState(), so it is the same run Reset + Auto Gravity
+// would give for that pose, only faster than real time.
+#define SIM_JOB_TIMER_ID 1007
+static void resetSimulationRunState(void);   // further down
+static void plotClear(void);                 // Live Plots, further down
+static void plotText(int x, int y, const char* s);
+static void plotRect(float x0, float y0, float x1, float y1);
+
+typedef enum { SIM_JOB_NONE = 0, SIM_JOB_MAP, SIM_JOB_COMPARE, SIM_JOB_POSE } SimJobKind;
+
+typedef enum { RUN_STANDS = 0, RUN_TOPPLES, RUN_NO_GROUND, RUN_FELL_OFF, RUN_NO_REST } RunOutcome;
+
+typedef struct
+{
+    RunOutcome outcome;
+    float tiltDeg;        // body angle at rest minus at the start
+    float restS;          // simulated seconds until it rested
+    float markEx, markEy; // environment point where it was dropped (ground below the centre of mass)
+} RunResult;
+
+static struct
+{
+    SimJobKind kind;
+    RobotScene base;            // all three robots' start poses
+    RobotScene runScene;        // the run in progress, kept between slices
+    BOOL runActive;
+    int index, total;           // current run, number of runs
+    int runSteps, restSteps;
+    float startAngle;
+    float bottomRy;             // below this (robot units) it fell off the environment
+    float dropRx[STABILITY_MAP_MAX_SAMPLES];   // where each run drops the centre of mass (robot x)
+    float topRy;
+} simJob;
+
+// Stability Map results (drawn until switched off or the environment changes)
+static struct
+{
+    BOOL shown;
+    int count, done;
+    RobotKind kind;
+    RunResult r[STABILITY_MAP_MAX_SAMPLES];
+    RobotScene rest[STABILITY_MAP_MAX_SAMPLES];   // where each drop ended (click its dot to see it)
+    float dotSx[STABILITY_MAP_MAX_SAMPLES], dotSy[STABILITY_MAP_MAX_SAMPLES], dotR;   // last drawn dots, screen px (y up)
+    int selected;                                 // clicked (pinned) dot, -1 = none
+    int hover;                                    // dot under the mouse, -1 = none
+} stabMap;
+static HWND hStabilityMapBtn = NULL;
+static HWND hPoseMapBtn = NULL;
+
+// Compare Robots: one recorded run per robot, played back side by side
+static const RobotKind compareKinds[3] = { ROBOT_KIND_ROCKY, ROBOT_KIND_SEMNI, ROBOT_KIND_STILO };
+static const char* compareNames[3] = { "ROCKY", "SEMNI", "STILO" };
+static struct
+{
+    BOOL computing, showing;
+    RobotScene* frames[3];
+    int frameCount[3], frameCap[3];
+    RunResult r[3];
+    float centerRx, centerRy;   // panel camera centre (robot units)
+    float startZoom;            // camera zoom when the comparison started (wheel zooms the panels)
+    DWORD playStartTick;
+} compare;
+static HWND hCompareBtn = NULL;
+
+static BOOL simJobActive(void) { return simJob.kind != SIM_JOB_NONE; }
+
+// ---- Resting Pose Map (Rocky): knee angle -> resting posture ----
+// Row 1: for each knee angle (POSE_MAP_STEP_DEG apart) Rocky is set down
+// gently on the ground below where he is now -- lowest point just touching,
+// no speed, nothing dropped -- with the knee motor holding that angle
+// (rockyMotorHold, like a real servo), so only Probe 1 (toppling) and
+// gravity move him until he rests. Row 2, the slow sweep: he is set down
+// once at -180 deg and the motor turns the knee up to +180 deg in
+// POSE_SWEEP_STEP_DEG steps (rockyMotorStep, as E/Q does), resting after
+// each step -- like a real experiment. Each rest is sorted by
+// classifyRockyPosture.
+typedef enum { POSE_NONE = 0, POSE_ON_LEG, POSE_SITTING, POSE_ON_SIDE, POSE_UPSIDE_DOWN,
+               POSE_NOT_RESTING, POSE_BLOCKED, POSE_KINDS } PoseKind;
+static const char* poseNames[POSE_KINDS] = { "not done", "on its leg (torso off the ground)", "sitting",
+                                             "lying on its side", "upside down", "still moving / fell off",
+                                             "motor blocked" };
+static const float poseColors[POSE_KINDS][3] = {
+    { 0.92f, 0.92f, 0.92f }, { 0.13f, 0.65f, 0.22f }, { 0.20f, 0.45f, 0.85f },
+    { 0.95f, 0.60f, 0.10f }, { 0.85f, 0.15f, 0.15f }, { 0.60f, 0.60f, 0.60f }, { 0.30f, 0.30f, 0.30f } };
+static struct
+{
+    BOOL shown;
+    int placeDone;                                 // row 1 cells done
+    PoseKind place[POSE_MAP_SAMPLES];
+    float placeTilt[POSE_MAP_SAMPLES];             // torso tilt from upright at rest
+    RobotScene placeRest[POSE_MAP_SAMPLES];        // resting pose (hover shows it)
+    PoseKind sweep[POSE_SWEEP_CELLS];
+    float sweepTilt[POSE_SWEEP_CELLS];
+    RobotScene sweepRest[POSE_SWEEP_CELLS];
+    int sweepDone;                                 // row 2 cells done
+    int sweepStepsHere;                            // steps since the last motor turn
+    float sweepDeg;                                // knee angle the motor is holding now
+    // sensorimotor manifold: knee k, start body angle s
+    PoseKind maniKind[MANI_KNEES][MANI_STARTS];    // POSE_NOT_RESTING = did not come to rest
+    float maniBody[MANI_KNEES][MANI_STARTS];       // resting body angle (deg, -180..180)
+    RobotScene maniRest[MANI_KNEES][MANI_STARTS];
+    int maniDone;                                  // runs done (k * MANI_STARTS + s)
+    float mx0, my0, mx1, my1;                      // manifold chart (screen px, y up)
+    float dotX[MANI_KNEES][MANI_STARTS], dotY[MANI_KNEES][MANI_STARTS], dotR[MANI_KNEES][MANI_STARTS];
+    int dotRep[MANI_KNEES][MANI_STARTS], dotN[MANI_KNEES];   // drawn dots: representative run per branch
+    float x0, x1, row1Y, row2Y, cellH;             // panel geometry (screen px, y up) for the hover
+    int hoverRow, hoverCell;                       // -1 = none
+} poseMap;
+
+static void poseMapSyncBtn(void)
+{
+    if (hPoseMapBtn) SendMessage(hPoseMapBtn, BM_SETCHECK, poseMap.shown ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+// Distinct resting body angles at knee column k: angle, how many starts end
+// there, a representative run and its posture. Returns the count.
+static int maniBranches(int k, float* ang, int* cnt, int* rep)
+{
+    int n = 0;
+    for (int s = 0; s < MANI_STARTS; s++)
+    {
+        int m = k * MANI_STARTS + s;
+        if (m >= poseMap.maniDone || poseMap.maniKind[k][s] == POSE_NOT_RESTING || poseMap.maniKind[k][s] == POSE_NONE) continue;
+        float a = poseMap.maniBody[k][s];
+        int j = 0;
+        for (; j < n; j++)
+        {
+            float d = fabsf(fmodf(a - ang[j] + 540.0f, 360.0f) - 180.0f);
+            if (d < MANI_SAME_DEG) { cnt[j]++; break; }
+        }
+        if (j == n) { ang[n] = a; cnt[n] = 1; rep[n] = s; n++; }
+    }
+    return n;
+}
+
+static float poseTorsoTiltDeg(const Rocky* r)
+{
+    // Torso "up" = from the knee circle to the torso's centre (world).
+    RockyEdgeSegment e[NUM_ROCKY_RECT_SEGMENTS];
+    CircleSegment c[NUM_ROCKY_BODY_CIRCLES];
+    computeRockyRectSegments(*r, e);
+    computeRockyBodyCircles(*r, c);
+    float cx = 0.0f, cy = 0.0f;
+    for (int i = 0; i < NUM_ROCKY_RECT_SEGMENTS; i++) { cx += e[i].start.x * 0.25f; cy += e[i].start.y * 0.25f; }
+    float ux = cx - c[0].center.x, uy = cy - c[0].center.y;
+    float len = sqrtf(ux * ux + uy * uy);
+    if (len < 1e-4f)
+    {
+        float a = r->angle * 3.14159265f / 180.0f;   // knee at the centre: the torso's own +y
+        ux = -sinf(a); uy = cosf(a); len = 1.0f;
+    }
+    float d = uy / len;
+    if (d > 1.0f) d = 1.0f;
+    if (d < -1.0f) d = -1.0f;
+    return acosf(d) * 180.0f / 3.14159265f;
+}
+
+// Sorts Rocky's current (resting) pose:
+//   torso clear of the ground                  -> on its leg
+//   torso touches, tilt <  POSE_SIT_MAX_DEG     -> sitting
+//   torso touches, tilt <= POSE_SIDE_MAX_DEG    -> lying on its side
+//   torso touches, tilt >  POSE_SIDE_MAX_DEG    -> upside down
+// "touches" = a torso corner or edge point closer than SIMULATION_MOTOR_CONTACT_TOL.
+static PoseKind classifyRockyPosture(float* tiltOut)
+{
+    const Rocky* r = &app.robotScene.rocky;
+    float tilt = poseTorsoTiltDeg(r);
+    if (tiltOut) *tiltOut = tilt;
+    BOOL torsoTouches = FALSE;
+    if (!r->bodyHidden)
+    {
+        float touching = robotLengthToEnvWorld(SIMULATION_MOTOR_CONTACT_TOL);
+        RockyEdgeSegment e[NUM_ROCKY_RECT_SEGMENTS];
+        computeRockyRectSegments(*r, e);
+        for (int i = 0; i < NUM_ROCKY_RECT_SEGMENTS; i++)
+            for (int t = 0; t < 8; t++)            // corners and points along the edges (walls, peaks)
+            {
+                float x, y;
+                robotPointToEnvWorld(e[i].start.x + (e[i].end.x - e[i].start.x) * t / 8.0f,
+                                     e[i].start.y + (e[i].end.y - e[i].start.y) * t / 8.0f, &x, &y);
+                if (nearestEnvDistance(x, y) - simEnvLineHalfWidthWorld() < touching) torsoTouches = TRUE;
+            }
+    }
+    if (!torsoTouches)               return POSE_ON_LEG;
+    if (tilt < POSE_SIT_MAX_DEG)     return POSE_SITTING;
+    if (tilt <= POSE_SIDE_MAX_DEG)   return POSE_ON_SIDE;
+    return POSE_UPSIDE_DOWN;
+}
+
+// Probe 1/2 start a fresh settle after the motor moved (as E/Q's revive, without its timer).
+static void poseRearmSettle(void)
+{
+    rockySettleConverged = FALSE;
+    rockyKneeSettleStep = SIMULATION_LEG_SETTLE_STEP_DEG;
+    rockyBodySettleStep = SIMULATION_BODY_SETTLE_STEP_DEG;
+    rockyBothProbesCommittedStreak = 0;
+    rockyKneeSettleGrowthStreak = 0;
+    rockyBodySettleGrowthStreak = 0;
+    postRotateSettleActive = TRUE;
+}
+
+static float bodyAngleOf(const RobotScene* s)
+{
+    if (s->activeKind == ROBOT_KIND_ROCKY) return s->rocky.angle;
+    if (s->activeKind == ROBOT_KIND_STILO) return s->stilo.angle;
+    return s->robot.angle;
+}
+
+static float wrapDeg(float a)
+{
+    a = fmodf(a, 360.0f);
+    if (a > 180.0f) a -= 360.0f;
+    if (a <= -180.0f) a += 360.0f;
+    return a;
+}
+
+// Environment strokes' bounding box (environment world units). FALSE if there are none.
+static BOOL envStrokeBounds(float* x0, float* y0, float* x1, float* y1)
+{
+    BOOL any = FALSE;
+    for (int s = 0; s < canvas.strokeCount; s++)
+    {
+        if (strokeLayer[s] != LAYER_ENVIRONMENT) continue;
+        int a = strokeStarts[s];
+        int b = (s + 1 < canvas.strokeCount) ? strokeStarts[s + 1] : canvas.pointCount;
+        for (int i = a; i + 1 < b; i += 2)
+        {
+            float x = points[i], y = points[i + 1];
+            if (!any) { *x0 = *x1 = x; *y0 = *y1 = y; any = TRUE; }
+            if (x < *x0) *x0 = x;
+            if (x > *x1) *x1 = x;
+            if (y < *y0) *y0 = y;
+            if (y > *y1) *y1 = y;
+        }
+    }
+    return any;
+}
+
+// Puts the active robot with its centre of mass at robot x rx, starting
+// above everything (topRy) and lowering it until it just touches the first
+// thing below, then lifts it SIM_JOB_DROP_GAP robot units. FALSE if nothing
+// is below (it would fall past bottomRy).
+static BOOL placeActiveRobotOnGround(float rx, float topRy, float bottomRy)
+{
+    PointF com = computeSimulationMassCenterWorld(&app);
+    translateActiveRobot(rx - com.x, topRy - com.y);
+    for (int i = 0; i < 200 && robotCollidesWithEnvironment(); i++)
+        translateActiveRobot(0.0f, 0.25f);          // defensive: start clear
+
+    const float step = SIM_JOB_LOWER_STEP;
+    for (;;)
+    {
+        translateActiveRobot(0.0f, -step);
+        if (robotCollidesWithEnvironment())
+        {
+            translateActiveRobot(0.0f, step);
+            float lo = 0.0f, hi = step;              // lo clear, hi touching
+            for (int k = 0; k < 12; k++)
+            {
+                float mid = 0.5f * (lo + hi);
+                translateActiveRobot(0.0f, -mid);
+                BOOL hit = robotCollidesWithEnvironment();
+                translateActiveRobot(0.0f, mid);
+                if (hit) hi = mid; else lo = mid;
+            }
+            translateActiveRobot(0.0f, -lo + SIM_JOB_DROP_GAP);
+            return TRUE;
+        }
+        if (computeSimulationMassCenterWorld(&app).y < bottomRy) return FALSE;
+    }
+}
+
+static void compareAddFrame(int k)
+{
+    if (compare.frameCount[k] == compare.frameCap[k])
+    {
+        int nc = compare.frameCap[k] ? compare.frameCap[k] * 2 : 256;
+        RobotScene* nf = (RobotScene*)realloc(compare.frames[k], sizeof(RobotScene) * (size_t)nc);
+        if (!nf) return;
+        compare.frames[k] = nf;
+        compare.frameCap[k] = nc;
+    }
+    compare.frames[k][compare.frameCount[k]++] = app.robotScene;
+}
+
+static void compareFree(void)
+{
+    for (int k = 0; k < 3; k++)
+    {
+        free(compare.frames[k]);
+        compare.frames[k] = NULL;
+        compare.frameCount[k] = compare.frameCap[k] = 0;
+    }
+}
+
+// Starts run simJob.index with app.robotScene (the job's scene) -- placed
+// and ready to step. FALSE when there is no ground (result recorded).
+static BOOL simJobBeginRun(void)
+{
+    app.robotScene = simJob.base;
+    if (simJob.kind == SIM_JOB_COMPARE)
+        app.robotScene.activeKind = compareKinds[simJob.index];
+    resetSimulationRunState();
+
+    if (simJob.kind == SIM_JOB_POSE)
+    {
+        BOOL sweep = simJob.index == POSE_MAP_SAMPLES;
+        int m = simJob.index - POSE_MAP_SAMPLES - 1;     // manifold run, or < 0
+        if (m >= 0)
+        {
+            app.robotScene.rocky.kneeAngle = -180.0f + (float)(MANI_KNEE_STEP_DEG * (m / MANI_STARTS));
+            app.robotScene.rocky.angle += (360.0f / MANI_STARTS) * (float)(m % MANI_STARTS);   // body turned this way
+        }
+        else
+            app.robotScene.rocky.kneeAngle = -180.0f + (sweep ? 0.0f : (float)(POSE_MAP_STEP_DEG * simJob.index));
+        if (!placeActiveRobotOnGround(simJob.dropRx[0], simJob.topRy, simJob.bottomRy))
+        {
+            if (m >= 0) { poseMap.maniKind[m / MANI_STARTS][m % MANI_STARTS] = POSE_NOT_RESTING; poseMap.maniDone = m + 1; }
+            else if (sweep) { for (int i = 0; i < POSE_SWEEP_CELLS; i++) poseMap.sweep[i] = POSE_NOT_RESTING; poseMap.sweepDone = POSE_SWEEP_CELLS; }
+            else       { poseMap.place[simJob.index] = POSE_NOT_RESTING; poseMap.placeDone = simJob.index + 1; }
+            return FALSE;
+        }
+        translateActiveRobot(0.0f, -SIM_JOB_DROP_GAP);   // set down: lowest point just touching
+        rockyMotorHold = TRUE;                           // the servo holds the knee angle
+        poseMap.sweepDeg = -180.0f;
+        poseMap.sweepStepsHere = 0;
+        simJob.startAngle = bodyAngleOf(&app.robotScene);
+        simJob.runSteps = 0;
+        simJob.restSteps = 0;
+        simJob.runActive = TRUE;
+        return TRUE;
+    }
+
+    RunResult* r = (simJob.kind == SIM_JOB_MAP) ? &stabMap.r[simJob.index] : &compare.r[simJob.index];
+    memset(r, 0, sizeof(*r));
+    float rx = simJob.dropRx[(simJob.kind == SIM_JOB_MAP) ? simJob.index : 0];
+    float k = robotLengthToEnvWorld(1.0f);
+    r->markEx = rx * k;
+    r->markEy = simJob.bottomRy * k;
+    if (!placeActiveRobotOnGround(rx, simJob.topRy, simJob.bottomRy))
+    {
+        r->outcome = RUN_NO_GROUND;
+        return FALSE;
+    }
+    PointF com = computeSimulationMassCenterWorld(&app);
+    float gy = simFindGroundBelowRobotPoint(com);
+    r->markEx = com.x * k;
+    r->markEy = gy * k;
+    simJob.startAngle = bodyAngleOf(&app.robotScene);
+    simJob.runSteps = 0;
+    simJob.restSteps = 0;
+    simJob.runActive = TRUE;
+    if (simJob.kind == SIM_JOB_COMPARE) compareAddFrame(simJob.index);
+    return TRUE;
+}
+
+// One simulation step of the current run; ends the run when the robot
+// rests, falls off the environment or runs out of steps.
+static void simJobStep(HWND hWnd)
+{
+    float accel, maxVel;
+    autoGravityAccel(&accel, &maxVel);
+    BOOL landed = autoGravityStepOnce(hWnd, (float)SIMULATION_AUTO_GRAVITY_STEP_MS, accel, maxVel);
+    simJob.runSteps++;
+    if (simJob.kind == SIM_JOB_COMPARE) compareAddFrame(simJob.index);
+
+    BOOL resting = landed && !settleBatchPending && (!settleSupportedKind() || rockySettleConverged);
+    simJob.restSteps = resting ? simJob.restSteps + 1 : 0;
+
+    if (simJob.kind == SIM_JOB_POSE)
+    {
+        BOOL fell = computeSimulationMassCenterWorld(&app).y < simJob.bottomRy;
+        if (simJob.index > POSE_MAP_SAMPLES)       // manifold run
+        {
+            if (simJob.restSteps < SIM_JOB_REST_STEPS && simJob.runSteps < SIM_JOB_MAX_STEPS && !fell) return;
+            int m = simJob.index - POSE_MAP_SAMPLES - 1, k = m / MANI_STARTS, s = m % MANI_STARTS;
+            float tilt;
+            poseMap.maniKind[k][s] = classifyRockyPosture(&tilt);
+            if (fell || simJob.restSteps < SIM_JOB_REST_STEPS) poseMap.maniKind[k][s] = POSE_NOT_RESTING;
+            poseMap.maniBody[k][s] = wrapDeg(app.robotScene.rocky.angle);
+            poseMap.maniRest[k][s] = app.robotScene;
+            poseMap.maniDone = m + 1;
+            simJob.runActive = FALSE;
+            return;
+        }
+        if (simJob.index < POSE_MAP_SAMPLES)
+        {
+            if (simJob.restSteps < SIM_JOB_REST_STEPS && simJob.runSteps < SIM_JOB_MAX_STEPS && !fell) return;
+            int i = simJob.index;
+            poseMap.place[i] = classifyRockyPosture(&poseMap.placeTilt[i]);
+            if (fell || simJob.restSteps < SIM_JOB_REST_STEPS) poseMap.place[i] = POSE_NOT_RESTING;
+            poseMap.placeRest[i] = app.robotScene;
+            poseMap.placeDone = i + 1;
+            simJob.runActive = FALSE;
+            return;
+        }
+        // slow sweep
+        poseMap.sweepStepsHere++;
+        if (simJob.restSteps < POSE_SWEEP_REST_STEPS && poseMap.sweepStepsHere < POSE_SWEEP_MAX_STEPS && !fell) return;
+        int c = poseMap.sweepDone;
+        poseMap.sweep[c] = classifyRockyPosture(&poseMap.sweepTilt[c]);
+        if (fell || simJob.restSteps < POSE_SWEEP_REST_STEPS) poseMap.sweep[c] = POSE_NOT_RESTING;
+        poseMap.sweepRest[c] = app.robotScene;
+        poseMap.sweepDone = c + 1;
+        if (fell || poseMap.sweepDone >= POSE_SWEEP_CELLS)
+        {
+            for (int k = poseMap.sweepDone; k < POSE_SWEEP_CELLS; k++) poseMap.sweep[k] = POSE_NOT_RESTING;
+            poseMap.sweepDone = POSE_SWEEP_CELLS;
+            simJob.runActive = FALSE;
+            return;
+        }
+        // the motor turns the knee on, in E/Q's small steps
+        BOOL savedSuppress = gSuppressGravityDebug;
+        gSuppressGravityDebug = TRUE;
+        int sub = (int)ceilf((float)POSE_SWEEP_STEP_DEG / SIMULATION_MOTOR_STEP_DEG);
+        BOOL moved = TRUE;
+        for (int k = 0; k < sub && moved; k++) moved = rockyMotorStep((float)POSE_SWEEP_STEP_DEG / (float)sub);
+        gSuppressGravityDebug = savedSuppress;
+        if (!moved)
+        {
+            for (int k = poseMap.sweepDone; k < POSE_SWEEP_CELLS; k++) poseMap.sweep[k] = POSE_BLOCKED;
+            poseMap.sweepDone = POSE_SWEEP_CELLS;
+            simJob.runActive = FALSE;
+            return;
+        }
+        poseMap.sweepDeg += (float)POSE_SWEEP_STEP_DEG;
+        poseMap.sweepStepsHere = 0;
+        simJob.restSteps = 0;
+        poseRearmSettle();
+        return;
+    }
+
+    RunResult* r = (simJob.kind == SIM_JOB_MAP) ? &stabMap.r[simJob.index] : &compare.r[simJob.index];
+    BOOL fell = computeSimulationMassCenterWorld(&app).y < simJob.bottomRy;
+    if (simJob.restSteps < SIM_JOB_REST_STEPS && simJob.runSteps < SIM_JOB_MAX_STEPS && !fell) return;
+
+    r->tiltDeg = wrapDeg(bodyAngleOf(&app.robotScene) - simJob.startAngle);
+    r->restS = (simJob.runSteps - simJob.restSteps) * SIMULATION_AUTO_GRAVITY_STEP_MS / 1000.0f;
+    if (fell)                                          r->outcome = RUN_FELL_OFF;
+    else if (simJob.restSteps < SIM_JOB_REST_STEPS)    r->outcome = RUN_NO_REST;
+    else if (fabsf(r->tiltDeg) > STABILITY_TOPPLE_DEG) r->outcome = RUN_TOPPLES;
+    else                                               r->outcome = RUN_STANDS;
+    if (simJob.kind == SIM_JOB_MAP) stabMap.rest[simJob.index] = app.robotScene;
+    simJob.runActive = FALSE;
+}
+
+static const char* runOutcomeText(RunOutcome o)
+{
+    switch (o)
+    {
+    case RUN_STANDS:    return "stays standing";
+    case RUN_TOPPLES:   return "topples";
+    case RUN_NO_GROUND: return "no ground below";
+    case RUN_FELL_OFF:  return "falls off the environment";
+    default:            return "still moving at the time limit";
+    }
+}
+
+static void simJobFinish(HWND hWnd, BOOL cancelled)
+{
+    SimJobKind kind = simJob.kind;
+    simJob.kind = SIM_JOB_NONE;
+    simJob.runActive = FALSE;
+    KillTimer(hWnd, SIM_JOB_TIMER_ID);
+    resetSimulationRunState();          // the live robot continues from rest
+    plotClear();
+
+    if (kind == SIM_JOB_MAP)
+    {
+        if (cancelled)
+        {
+            stabMap.shown = FALSE;
+            if (hStabilityMapBtn) SendMessage(hStabilityMapBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+            printf("[MAP] Stability map cancelled\n");
+        }
+        else
+        {
+            int st = 0, tp = 0;
+            for (int i = 0; i < stabMap.count; i++)
+            {
+                if (stabMap.r[i].outcome == RUN_STANDS) st++;
+                if (stabMap.r[i].outcome == RUN_TOPPLES) tp++;
+            }
+            printf("[MAP] Stability map done: %d drops, %d stay standing, %d topple (tilt > %.0f deg)\n",
+                   stabMap.count, st, tp, STABILITY_TOPPLE_DEG);
+        }
+    }
+    else if (kind == SIM_JOB_POSE)
+    {
+        if (cancelled)
+        {
+            poseMap.shown = FALSE;
+            poseMapSyncBtn();
+            printf("[POSE] Resting pose map cancelled\n");
+        }
+        else
+        {
+            int n[POSE_KINDS] = { 0 };
+            for (int i = 0; i < POSE_MAP_SAMPLES; i++) n[poseMap.place[i]]++;
+            printf("[POSE] Resting pose map done (row 1, %d knee angles): on its leg %d, sitting %d, on its side %d, upside down %d, other %d\n",
+                   POSE_MAP_SAMPLES, n[POSE_ON_LEG], n[POSE_SITTING], n[POSE_ON_SIDE], n[POSE_UPSIDE_DOWN],
+                   n[POSE_NOT_RESTING] + n[POSE_BLOCKED]);
+            for (int i = 0; i < POSE_SWEEP_CELLS; i++)
+                if (i == 0 || poseMap.sweep[i] != poseMap.sweep[i - 1])
+                    printf("[POSE] slow sweep: from knee %4d deg: %s\n", -180 + i * POSE_SWEEP_STEP_DEG, poseNames[poseMap.sweep[i]]);
+            int pts = 0, maxB = 0, noRest = 0;
+            for (int k = 0; k < MANI_KNEES; k++)
+            {
+                float ang[MANI_STARTS]; int cnt[MANI_STARTS], rep[MANI_STARTS];
+                int n = maniBranches(k, ang, cnt, rep);
+                pts += n; if (n > maxB) maxB = n;
+                for (int q = 0; q < MANI_STARTS; q++) if (poseMap.maniKind[k][q] == POSE_NOT_RESTING) noRest++;
+            }
+            printf("[MANIFOLD] done: %d knee angles x %d start body angles, %d stable poses (up to %d per knee angle), %d runs did not come to rest\n",
+                   MANI_KNEES, MANI_STARTS, pts, maxB, noRest);
+        }
+    }
+    else if (kind == SIM_JOB_COMPARE)
+    {
+        compare.computing = FALSE;
+        if (cancelled)
+        {
+            compareFree();
+            compare.showing = FALSE;
+            if (hCompareBtn) SendMessage(hCompareBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+            printf("[COMPARE] cancelled\n");
+        }
+        else
+        {
+            compare.showing = TRUE;
+            compare.playStartTick = GetTickCount();
+            for (int k = 0; k < 3; k++)
+                printf("[COMPARE] %s: %s, tilt %.1f deg, rest after %.2f s\n", compareNames[k],
+                       runOutcomeText(compare.r[k].outcome), compare.r[k].tiltDeg, compare.r[k].restS);
+        }
+    }
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+static void simJobCancel(HWND hWnd)
+{
+    if (!simJobActive()) return;
+    RobotScene live = app.robotScene;   // between slices this is always the live robot
+    simJobFinish(hWnd, TRUE);
+    app.robotScene = live;
+}
+
+// One time slice (SIM_JOB_SLICE_MS) of the running job.
+static void simJobSlice(HWND hWnd)
+{
+    if (!simJobActive()) return;
+    if (appMode != APP_MODE_SIMULATION) { simJobCancel(hWnd); return; }
+
+    RobotScene live = app.robotScene;
+    BOOL savedSmooth = smoothMotionEnabled, savedLog = simPhysicsLogEnabled;
+    smoothMotionEnabled = FALSE;   // no pose history for the drawn robot
+    simPhysicsLogEnabled = FALSE;  // the runs don't fill the Simulation Log
+    app.robotScene = simJob.runScene;
+
+    double t0 = perfNowMs();
+    BOOL finished = FALSE;
+    while (perfNowMs() - t0 < SIM_JOB_SLICE_MS)
+    {
+        if (!simJob.runActive)
+        {
+            if (simJob.index >= simJob.total) { finished = TRUE; break; }
+            if (!simJobBeginRun())
+            {
+                if (simJob.kind == SIM_JOB_MAP) stabMap.done = simJob.index + 1;
+                simJob.index++;
+            }
+            continue;
+        }
+        simJobStep(hWnd);
+        if (!simJob.runActive)
+        {
+            if (simJob.kind == SIM_JOB_MAP)
+            {
+                const RunResult* r = &stabMap.r[simJob.index];
+                printf("[MAP] drop %d/%d at x=%.3f: %s (tilt %.1f deg, rest after %.2f s)\n",
+                       simJob.index + 1, simJob.total, r->markEx, runOutcomeText(r->outcome), r->tiltDeg, r->restS);
+                stabMap.done = simJob.index + 1;
+            }
+            else if (simJob.kind == SIM_JOB_POSE && simJob.index < POSE_MAP_SAMPLES)
+                printf("[POSE] knee %4d deg: %s (torso tilt %.0f deg)\n", -180 + POSE_MAP_STEP_DEG * simJob.index,
+                       poseNames[poseMap.place[simJob.index]], poseMap.placeTilt[simJob.index]);
+            else if (simJob.kind == SIM_JOB_POSE && simJob.index > POSE_MAP_SAMPLES
+                     && (simJob.index - POSE_MAP_SAMPLES - 1) % MANI_STARTS == MANI_STARTS - 1)
+            {
+                int k = (simJob.index - POSE_MAP_SAMPLES - 1) / MANI_STARTS;
+                float ang[MANI_STARTS]; int cnt[MANI_STARTS], rep[MANI_STARTS];
+                int n = maniBranches(k, ang, cnt, rep);
+                printf("[MANIFOLD] knee %4d deg: %d stable pose(s):", -180 + MANI_KNEE_STEP_DEG * k, n);
+                for (int j = 0; j < n; j++) printf("  body %.0f deg (%s, %d/%d)", ang[j], poseNames[poseMap.maniKind[k][rep[j]]], cnt[j], MANI_STARTS);
+                printf("\n");
+            }
+            simJob.index++;
+        }
+    }
+
+    simJob.runScene = app.robotScene;
+    app.robotScene = live;
+    smoothMotionEnabled = savedSmooth;
+    simPhysicsLogEnabled = savedLog;
+    if (finished) simJobFinish(hWnd, FALSE);
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+// Shared start: base pose, height range, stop whatever the user was doing.
+static BOOL simJobStart(HWND hWnd, SimJobKind kind, int total)
+{
+    float ex0, ey0, ex1, ey1;
+    if (!envStrokeBounds(&ex0, &ey0, &ex1, &ey1))
+    {
+        MessageBoxW(hWnd, L"Draw an environment first (Mode > Design > Environment).",
+                    kind == SIM_JOB_MAP ? L"Stability Map" : kind == SIM_JOB_POSE ? L"Resting Pose Map" : L"Compare Robots",
+                    MB_OK | MB_ICONINFORMATION);
+        return FALSE;
+    }
+    if (gaitActive) ToggleGait(hWnd);
+    rockyKneeHoldE = rockyKneeHoldQ = FALSE;
+    KillTimer(hWnd, ROCKY_KNEE_HOLD_TIMER_ID);
+    semniJointHoldE = semniJointHoldQ = FALSE;
+    KillTimer(hWnd, SEMNI_JOINT_HOLD_TIMER_ID);
+    app.draggingRobotSim = FALSE;
+
+    float k = robotLengthToEnvWorld(1.0f);
+    if (k <= 0.0f) return FALSE;
+    simJob.base = haveSimulationStartSnapshot ? simulationStartSnapshot : app.robotScene;
+    simJob.base.activeKind = app.robotScene.activeKind;
+    simJob.topRy = ey1 / k + SIM_JOB_START_ABOVE;
+    simJob.bottomRy = ey0 / k - SIM_JOB_FALL_BELOW;
+    simJob.kind = kind;
+    simJob.index = 0;
+    simJob.total = total;
+    simJob.runActive = FALSE;
+    SetTimer(hWnd, SIM_JOB_TIMER_ID, SIM_JOB_TIMER_MS, NULL);
+    return TRUE;
+}
+
+static void stabilityMapStart(HWND hWnd)
+{
+    float ex0, ey0, ex1, ey1;
+    if (!envStrokeBounds(&ex0, &ey0, &ex1, &ey1)) { simJobStart(hWnd, SIM_JOB_MAP, 0); return; }
+    int n = STABILITY_MAP_SAMPLES;
+    if (n > STABILITY_MAP_MAX_SAMPLES) n = STABILITY_MAP_MAX_SAMPLES;
+    if (n < 2) n = 2;
+    float k = robotLengthToEnvWorld(1.0f);
+    float inset = 0.03f * (ex1 - ex0);
+    for (int i = 0; i < n; i++)
+    {
+        float ex = (ex0 + inset) + (ex1 - ex0 - 2 * inset) * (float)i / (float)(n - 1);
+        simJob.dropRx[i] = (k > 0.0f) ? ex / k : 0.0f;
+    }
+    if (poseMap.shown) { if (simJob.kind == SIM_JOB_POSE) simJobCancel(hWnd); poseMap.shown = FALSE; poseMapSyncBtn(); }
+    memset(&stabMap, 0, sizeof(stabMap));
+    stabMap.selected = -1;
+    stabMap.hover = -1;
+    stabMap.count = n;
+    stabMap.kind = app.robotScene.activeKind;
+    if (!simJobStart(hWnd, SIM_JOB_MAP, n)) { if (hStabilityMapBtn) SendMessage(hStabilityMapBtn, BM_SETCHECK, BST_UNCHECKED, 0); return; }
+    stabMap.shown = TRUE;
+    printf("[MAP] Stability map: %d drops of the %s across the environment\n", n,
+           stabMap.kind == ROBOT_KIND_ROCKY ? "Rocky" : stabMap.kind == ROBOT_KIND_STILO ? "Stilo" : "Semni");
+}
+
+static void stabilityMapClear(HWND hWnd)
+{
+    if (simJob.kind == SIM_JOB_MAP) simJobCancel(hWnd);
+    stabMap.shown = FALSE;
+    stabMap.selected = -1;
+    stabMap.hover = -1;
+    if (hStabilityMapBtn) SendMessage(hStabilityMapBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+}
+
+static void compareStart(HWND hWnd)
+{
+    compareFree();
+    memset(compare.r, 0, sizeof(compare.r));
+    // All three drop where the robot's centre of mass is now.
+    PointF com = computeSimulationMassCenterWorld(&app);
+    simJob.dropRx[0] = com.x;
+    if (!simJobStart(hWnd, SIM_JOB_COMPARE, 3)) { if (hCompareBtn) SendMessage(hCompareBtn, BM_SETCHECK, BST_UNCHECKED, 0); return; }
+    compare.computing = TRUE;
+    compare.showing = FALSE;
+    compare.centerRx = com.x;
+    compare.centerRy = simFindGroundBelowRobotPoint(com) + SIM_COMPARE_VIEW_LIFT;
+    compare.startZoom = simCameraGetZoom();
+    printf("[COMPARE] Rocky, Semni and Stilo dropped at x=%.3f\n", com.x * robotLengthToEnvWorld(1.0f));
+}
+
+static void compareLeave(HWND hWnd)
+{
+    if (simJob.kind == SIM_JOB_COMPARE) simJobCancel(hWnd);
+    compare.showing = FALSE;
+    compare.computing = FALSE;
+    compareFree();
+    if (hCompareBtn) SendMessage(hCompareBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+static void poseMapClear(HWND hWnd)
+{
+    if (simJob.kind == SIM_JOB_POSE) simJobCancel(hWnd);
+    poseMap.shown = FALSE;
+    poseMap.hoverRow = -1;
+    poseMapSyncBtn();
+    InvalidateRect(hWnd, NULL, FALSE);
+}
+
+static void poseMapStart(HWND hWnd)
+{
+    if (app.robotScene.activeKind != ROBOT_KIND_ROCKY)
+    {
+        poseMapSyncBtn();
+        MessageBoxW(hWnd, L"The Resting Pose Map is for Rocky (his knee motor). Pick Rocky first.",
+                    L"Resting Pose Map", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (compare.showing || compare.computing) compareLeave(hWnd);
+    if (simJobActive()) simJobCancel(hWnd);
+    stabilityMapClear(hWnd);
+    memset(&poseMap, 0, sizeof(poseMap));
+    poseMap.hoverRow = -1;
+    PointF com = computeSimulationMassCenterWorld(&app);
+    simJob.dropRx[0] = com.x;                     // set down where he is now
+    if (!simJobStart(hWnd, SIM_JOB_POSE, POSE_MAP_SAMPLES + 1 + MANI_KNEES * MANI_STARTS)) { poseMapSyncBtn(); return; }
+    poseMap.shown = TRUE;
+    poseMapSyncBtn();
+    printf("[POSE] Resting pose map: Rocky set down at x=%.3f with the knee held at %d angles, then a slow sweep\n",
+           com.x * robotLengthToEnvWorld(1.0f), POSE_MAP_SAMPLES);
+}
+
+// Mouse position in the GL window (client px, y down).
+static POINT mouseClientPoint(void)
+{
+    POINT pt;
+    GetCursorPos(&pt);
+    ScreenToClient(hWndGL, &pt);
+    return pt;
+}
+
+// Which cell the mouse is over (from the last drawn panel), or -1.
+static void poseMapUpdateHover(void)
+{
+    poseMap.hoverRow = -1;
+    if (!poseMap.shown || simJobActive() || poseMap.x1 <= poseMap.x0) return;
+    POINT pt = mouseClientPoint();
+    float mx = (float)pt.x, my = (float)(glWindowHeight - pt.y);
+    // manifold dot (nearest within its radius + 4 px)
+    float best = 1e9f;
+    for (int k = 0; k < MANI_KNEES; k++)
+        for (int j = 0; j < poseMap.dotN[k]; j++)
+        {
+            float dx = mx - poseMap.dotX[k][j], dy = my - poseMap.dotY[k][j], d = dx * dx + dy * dy;
+            float r = poseMap.dotR[k][j] + 4.0f;
+            if (d < r * r && d < best) { best = d; poseMap.hoverRow = 2; poseMap.hoverCell = k * MANI_STARTS + poseMap.dotRep[k][j]; }
+        }
+    if (poseMap.hoverRow == 2) return;
+    if (mx < poseMap.x0 || mx >= poseMap.x1) return;
+    float f = (mx - poseMap.x0) / (poseMap.x1 - poseMap.x0);
+    if (my >= poseMap.row1Y && my < poseMap.row1Y + poseMap.cellH)
+    { poseMap.hoverRow = 0; poseMap.hoverCell = (int)(f * POSE_MAP_SAMPLES); }
+    else if (my >= poseMap.row2Y && my < poseMap.row2Y + poseMap.cellH)
+    { poseMap.hoverRow = 1; poseMap.hoverCell = (int)(f * POSE_SWEEP_CELLS); }
+}
+
+// The hovered cell's resting pose, or NULL.
+static const RobotScene* poseMapHoverScene(void)
+{
+    if (poseMap.hoverRow == 2 && poseMap.hoverCell >= 0 && poseMap.hoverCell < poseMap.maniDone)
+        return &poseMap.maniRest[poseMap.hoverCell / MANI_STARTS][poseMap.hoverCell % MANI_STARTS];
+    if (poseMap.hoverRow == 0 && poseMap.hoverCell >= 0 && poseMap.hoverCell < poseMap.placeDone
+        && poseMap.place[poseMap.hoverCell] != POSE_NONE)
+        return &poseMap.placeRest[poseMap.hoverCell];
+    if (poseMap.hoverRow == 1 && poseMap.hoverCell >= 0 && poseMap.hoverCell < poseMap.sweepDone
+        && poseMap.sweep[poseMap.hoverCell] != POSE_NOT_RESTING && poseMap.sweep[poseMap.hoverCell] != POSE_BLOCKED)
+        return &poseMap.sweepRest[poseMap.hoverCell];
+    return NULL;
+}
+
+// Panel: two colour strips over the knee angle (-180 .. +180 deg) and a legend.
+static void poseMapDrawHud(void)
+{
+    if (!poseMap.shown || appMode != APP_MODE_SIMULATION) return;
+    int W = glWindowWidth, H = glWindowHeight;
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    BOOL compact = uiSmall();
+    int lh = uiLineH();
+    float x = (float)uiTextLeft();
+    float labelW = compact ? 46.0f : 70.0f;
+    float w = (float)W - x - (compact ? 90.0f : 180.0f);      // clear of the FPS readout
+    if (w > 900.0f) w = 900.0f;
+    if (w < 240.0f) w = 240.0f;
+    float cx0 = x + labelW, cx1 = x + w;
+    float cellH = (float)lh + 2.0f;
+    float y = (float)(H - 10 - lh);
+    char s[220];
+
+    glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
+    if (simJob.kind == SIM_JOB_POSE && simJob.index > POSE_MAP_SAMPLES)
+        snprintf(s, sizeof(s), compact ? "RESTING POSE MAP: manifold %d of %d ...  key/click cancels"
+                                       : "RESTING POSE MAP (Rocky): manifold, set-down %d of %d ...   any key or click cancels",
+                 poseMap.maniDone + 1, MANI_KNEES * MANI_STARTS);
+    else if (simJob.kind == SIM_JOB_POSE)
+        snprintf(s, sizeof(s), compact ? "RESTING POSE MAP: %s %d of %d ...  key/click cancels"
+                                       : "RESTING POSE MAP (Rocky): %s %d of %d ...   any key or click cancels",
+                 simJob.index < POSE_MAP_SAMPLES ? "knee angle" : "slow sweep, step",
+                 simJob.index < POSE_MAP_SAMPLES ? simJob.index + 1 : poseMap.sweepDone + 1,
+                 simJob.index < POSE_MAP_SAMPLES ? POSE_MAP_SAMPLES : POSE_SWEEP_CELLS);
+    else
+        snprintf(s, sizeof(s), compact ? "RESTING POSE MAP (Rocky): knee angle -> resting posture"
+                                       : "RESTING POSE MAP (Rocky): which knee angle (held by the motor) ends in which resting posture");
+    plotText((int)x, (int)y, s);
+    glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+    plotText((int)x, (int)y - lh, compact ? "set down, no drop; hover a cell = its resting pose"
+                                          : "Set down on the ground below him (no drop), only toppling moves him.   Hover a cell to see that resting pose.");
+
+    float r1 = y - 2.0f * lh - cellH - 4.0f, r2 = r1 - cellH - 4.0f;
+    poseMap.x0 = cx0; poseMap.x1 = cx1; poseMap.row1Y = r1; poseMap.row2Y = r2; poseMap.cellH = cellH;
+
+    const PoseKind* rows[2] = { poseMap.place, poseMap.sweep };
+    int counts[2] = { POSE_MAP_SAMPLES, POSE_SWEEP_CELLS };
+    int done[2] = { poseMap.placeDone, poseMap.sweepDone };
+    float ys[2] = { r1, r2 };
+    const char* labels[2] = { compact ? "placed" : "set down", compact ? "sweep" : "slow sweep" };
+    for (int row = 0; row < 2; row++)
+    {
+        glColor4f(0.25f, 0.25f, 0.25f, 1.0f);
+        plotText((int)x, (int)(ys[row] + 3.0f), labels[row]);
+        float cw = (cx1 - cx0) / (float)counts[row];
+        for (int i = 0; i < counts[row]; i++)
+        {
+            PoseKind k = (i < done[row]) ? rows[row][i] : POSE_NONE;
+            const float* c = poseColors[k];
+            BOOL hot = (poseMap.hoverRow == row && poseMap.hoverCell == i);
+            glColor4f(c[0], c[1], c[2], hot ? 1.0f : 0.85f);
+            plotRect(cx0 + i * cw, ys[row], cx0 + (i + 1) * cw - (cw > 6.0f ? 1.0f : 0.0f), ys[row] + cellH);
+            if (hot)
+            {
+                glColor4f(0.0f, 0.0f, 0.0f, 1.0f);
+                glLineWidth(2.0f);
+                glBegin(GL_LINE_LOOP);
+                glVertex2f(cx0 + i * cw, ys[row]); glVertex2f(cx0 + (i + 1) * cw, ys[row]);
+                glVertex2f(cx0 + (i + 1) * cw, ys[row] + cellH); glVertex2f(cx0 + i * cw, ys[row] + cellH);
+                glEnd();
+                glLineWidth(1.0f);
+            }
+        }
+    }
+    // knee angle ticks under row 2
+    glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+    for (int a = -180; a <= 180; a += 90)
+    {
+        float tx = cx0 + (cx1 - cx0) * (a + 180) / 360.0f;
+        glBegin(GL_LINES); glVertex2f(tx, r2 - 3.0f); glVertex2f(tx, r2); glEnd();
+        snprintf(s, sizeof(s), "%d", a);
+        plotText((int)tx - (a < 0 ? 12 : a == 0 ? 3 : 9), (int)(r2 - lh), s);
+    }
+    plotText((int)(cx1 + 22.0f), (int)(r2 - lh), compact ? "deg" : "knee deg");
+
+    // legend
+    float ly = r2 - 2.0f * lh - 4.0f, lx = x;
+    for (int k = POSE_ON_LEG; k < POSE_KINDS; k++)
+    {
+        const char* name = compact ? (k == POSE_ON_LEG ? "on leg" : k == POSE_NOT_RESTING ? "moving/fell" : poseNames[k]) : poseNames[k];
+        float tw = (float)(strlen(name) * (compact ? 6 : 7) + 26);
+        if (lx + tw > cx1 + 60.0f) { lx = x; ly -= lh; }
+        glColor4f(poseColors[k][0], poseColors[k][1], poseColors[k][2], 1.0f);
+        plotRect(lx, ly + 1.0f, lx + 12.0f, ly + 11.0f);
+        glColor4f(0.25f, 0.25f, 0.25f, 1.0f);
+        plotText((int)(lx + 16.0f), (int)ly, name);
+        lx += tw;
+    }
+
+    // ---- sensorimotor manifold chart: knee angle across, resting body angle up ----
+    {
+        float right = (float)W - 20.0f;
+        float mx0, mx1, mtop, mh;
+        if (right - (cx1 + 80.0f) >= 380.0f)            // room on the right
+        {
+            mx1 = right;
+            mx0 = mx1 - 560.0f < cx1 + 80.0f ? cx1 + 80.0f : mx1 - 560.0f;
+            mtop = (float)(H - 90 - 2 * lh);
+        }
+        else                                             // below the strips
+        {
+            mx0 = x + 50.0f;
+            mx1 = mx0 + 520.0f > cx1 ? cx1 : mx0 + 520.0f;
+            mtop = ly - 3.0f * lh - 6.0f;
+        }
+        mh = (mx1 - mx0) * 0.62f;
+        if (mh > 360.0f) mh = 360.0f;
+        if (mh > mtop - 90.0f) mh = mtop - 90.0f;
+        if (mh < 80.0f) mh = 80.0f;
+        float mbot = mtop - mh;
+        poseMap.mx0 = mx0; poseMap.mx1 = mx1; poseMap.my0 = mbot; poseMap.my1 = mtop;
+
+        glColor4f(1.0f, 1.0f, 1.0f, 0.9f);
+        plotRect(mx0 - 46.0f, mbot - 2.2f * lh - 4.0f, mx1 + 8.0f, mtop + 2.7f * lh + 10.0f);
+        glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
+        plotText((int)(mx0 - 40.0f), (int)(mtop + 1.5f * lh + 8), compact ? "MANIFOLD: resting body angle" : "SENSORIMOTOR MANIFOLD (Rocky): every stable resting body angle per knee angle");
+        glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+        snprintf(s, sizeof(s), compact ? "dot size = starts (of %d) ending there" : "set down with the body turned %d ways per knee angle; bigger dot = more of them end there", MANI_STARTS);
+        plotText((int)(mx0 - 40.0f), (int)(mtop + 0.5f * lh + 6), s);
+        glColor4f(0.97f, 0.97f, 0.97f, 1.0f);
+        plotRect(mx0, mbot, mx1, mtop);
+        glColor4f(0.80f, 0.80f, 0.80f, 1.0f);
+        for (int a = -180; a <= 180; a += 90)
+        {
+            float gx = mx0 + (mx1 - mx0) * (a + 180) / 360.0f, gy = mbot + mh * (a + 180) / 360.0f;
+            glBegin(GL_LINES); glVertex2f(gx, mbot); glVertex2f(gx, mtop); glVertex2f(mx0, gy); glVertex2f(mx1, gy); glEnd();
+        }
+        glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+        for (int a = -180; a <= 180; a += 90)
+        {
+            float gx = mx0 + (mx1 - mx0) * (a + 180) / 360.0f, gy = mbot + mh * (a + 180) / 360.0f;
+            snprintf(s, sizeof(s), "%d", a);
+            plotText((int)gx - (a < 0 ? 12 : a == 0 ? 3 : 9), (int)(mbot - lh), s);
+            plotText((int)(mx0 - 34.0f), (int)(gy - lh / 3), s);
+        }
+        plotText((int)(mx1 - 60.0f), (int)(mbot - 2 * lh), "knee deg");
+        plotText((int)(mx0 - 40.0f), (int)(mbot - 2 * lh), "body deg (up)");
+
+        float ang[MANI_KNEES][MANI_STARTS]; int cnt[MANI_KNEES][MANI_STARTS], rep[MANI_KNEES][MANI_STARTS], nb[MANI_KNEES];
+        for (int k = 0; k < MANI_KNEES; k++) nb[k] = maniBranches(k, ang[k], cnt[k], rep[k]);
+        float colW = (mx1 - mx0) / (float)MANI_KNEES;
+        // curves: join each pose to the closest one at the next knee angle
+        glColor4f(0.45f, 0.45f, 0.50f, 0.9f);
+        glLineWidth(1.5f);
+        glBegin(GL_LINES);
+        for (int k = 0; k + 1 < MANI_KNEES; k++)
+            for (int j = 0; j < nb[k]; j++)
+            {
+                int bj = -1; float bd = MANI_LINK_DEG;
+                for (int q = 0; q < nb[k + 1]; q++)
+                {
+                    float d = fabsf(ang[k + 1][q] - ang[k][j]);    // no join across the +-180 seam
+                    if (d < bd) { bd = d; bj = q; }
+                }
+                if (bj < 0) continue;
+                glVertex2f(mx0 + (k + 0.5f) * colW, mbot + mh * (ang[k][j] + 180.0f) / 360.0f);
+                glVertex2f(mx0 + (k + 1.5f) * colW, mbot + mh * (ang[k + 1][bj] + 180.0f) / 360.0f);
+            }
+        glEnd();
+        glLineWidth(1.0f);
+        for (int k = 0; k < MANI_KNEES; k++)
+        {
+            poseMap.dotN[k] = nb[k];
+            for (int j = 0; j < nb[k]; j++)
+            {
+                float px = mx0 + (k + 0.5f) * colW, py = mbot + mh * (ang[k][j] + 180.0f) / 360.0f;
+                float r = (compact ? 1.5f : 2.0f) + (compact ? 0.5f : 0.8f) * (float)cnt[k][j];
+                const float* c = poseColors[poseMap.maniKind[k][rep[k][j]]];
+                BOOL hot = poseMap.hoverRow == 2 && poseMap.hoverCell / MANI_STARTS == k
+                           && fabsf(poseMap.maniBody[k][poseMap.hoverCell % MANI_STARTS] - ang[k][j]) < 0.01f;
+                if (hot)
+                {
+                    glColor4f(0.0f, 0.0f, 0.0f, 1.0f);
+                    glBegin(GL_TRIANGLE_FAN); glVertex2f(px, py);
+                    for (int q = 0; q <= 16; q++) glVertex2f(px + (r + 2.5f) * cosf(q * 6.2831853f / 16), py + (r + 2.5f) * sinf(q * 6.2831853f / 16));
+                    glEnd();
+                }
+                glColor4f(c[0], c[1], c[2], 1.0f);
+                glBegin(GL_TRIANGLE_FAN); glVertex2f(px, py);
+                for (int q = 0; q <= 16; q++) glVertex2f(px + r * cosf(q * 6.2831853f / 16), py + r * sinf(q * 6.2831853f / 16));
+                glEnd();
+                poseMap.dotX[k][j] = px; poseMap.dotY[k][j] = py; poseMap.dotR[k][j] = r; poseMap.dotRep[k][j] = rep[k][j];
+            }
+        }
+    }
+
+    // hovered cell readout
+    const RobotScene* hs = poseMapHoverScene();
+    if (poseMap.hoverRow == 2 && hs)
+    {
+        int k = poseMap.hoverCell / MANI_STARTS, s0 = poseMap.hoverCell % MANI_STARTS;
+        float ang[MANI_STARTS]; int cnt[MANI_STARTS], rep[MANI_STARTS];
+        int n = maniBranches(k, ang, cnt, rep), c = 0;
+        for (int j = 0; j < n; j++) if (rep[j] == s0) c = cnt[j];
+        snprintf(s, sizeof(s), "manifold, knee %d deg: body at rest %.0f deg, %s -- %d of %d start angles end here (drawn in place of the robot)",
+                 -180 + MANI_KNEE_STEP_DEG * k, poseMap.maniBody[k][s0], poseNames[poseMap.maniKind[k][s0]], c, MANI_STARTS);
+        glColor4f(0.10f, 0.10f, 0.45f, 1.0f);
+        plotText((int)x, (int)(ly - lh), s);
+    }
+    else if (poseMap.hoverRow >= 0 && poseMap.hoverRow < 2)
+    {
+        int i = poseMap.hoverCell;
+        int knee = poseMap.hoverRow == 0 ? -180 + POSE_MAP_STEP_DEG * i : -180 + POSE_SWEEP_STEP_DEG * i;
+        PoseKind k = poseMap.hoverRow == 0 ? (i < poseMap.placeDone ? poseMap.place[i] : POSE_NONE)
+                                           : (i < poseMap.sweepDone ? poseMap.sweep[i] : POSE_NONE);
+        float tilt = poseMap.hoverRow == 0 ? poseMap.placeTilt[i] : poseMap.sweepTilt[i];
+        if (hs) snprintf(s, sizeof(s), "%s, knee %d deg: %s (torso tilted %.0f deg from upright) -- drawn in place of the robot",
+                         poseMap.hoverRow == 0 ? "set down" : "slow sweep", knee, poseNames[k], tilt);
+        else    snprintf(s, sizeof(s), "knee %d deg: %s", knee, poseNames[k]);
+        glColor4f(0.10f, 0.10f, 0.45f, 1.0f);
+        plotText((int)x, (int)(ly - lh), s);
+    }
+}
+
+// Stability Map dot colours (also used by the legend).
+static void stabilityOutcomeColor(RunOutcome o, float* r, float* g, float* b)
+{
+    if (o == RUN_STANDS)        { *r = 0.10f; *g = 0.70f; *b = 0.20f; }
+    else if (o == RUN_TOPPLES)  { *r = 0.90f; *g = 0.12f; *b = 0.10f; }
+    else if (o == RUN_FELL_OFF) { *r = 0.25f; *g = 0.25f; *b = 0.30f; }
+    else                        { *r = 0.62f; *g = 0.62f; *b = 0.62f; }   // still teetering at the time limit
+}
+
+static const char* stabilityLegendText(RunOutcome o)
+{
+    switch (o)
+    {
+    case RUN_STANDS:   return "stays standing (turns less than 30 deg)";
+    case RUN_TOPPLES:  return "topples (body turns more than 30 deg)";
+    case RUN_FELL_OFF: return "falls off the environment";
+    default:           return "still teetering when the time ran out";
+    }
+}
+
+// Stability Map dot at a client point (y down), or -1.
+static int stabilityMapDotAt(int x, int yDown)
+{
+    float mx = (float)x, my = (float)(glWindowHeight - yDown);
+    float best = 1e9f;
+    int hit = -1;
+    float reach = stabMap.dotR + 6.0f;
+    for (int i = 0; i < stabMap.done && i < stabMap.count; i++)
+    {
+        if (stabMap.r[i].outcome == RUN_NO_GROUND) continue;
+        float dx = mx - stabMap.dotSx[i], dy = my - stabMap.dotSy[i], d = dx * dx + dy * dy;
+        if (d < reach * reach && d < best) { best = d; hit = i; }
+    }
+    return hit;
+}
+
+// Hovering a dot previews where that drop came to rest (like the Resting Pose Map cells).
+static void stabilityMapUpdateHover(void)
+{
+    stabMap.hover = -1;
+    if (!stabMap.shown || simJobActive() || appMode != APP_MODE_SIMULATION) return;
+    POINT pt = mouseClientPoint();
+    stabMap.hover = stabilityMapDotAt(pt.x, pt.y);
+}
+
+// Click on a Stability Map dot: pins (or unpins) its preview.
+// TRUE if the click hit a dot.
+static BOOL stabilityMapClick(HWND hWnd, int x, int yDown)
+{
+    if (!stabMap.shown || simJobActive() || appMode != APP_MODE_SIMULATION) return FALSE;
+    int hit = stabilityMapDotAt(x, yDown);
+    if (hit < 0)
+    {
+        if (stabMap.selected < 0) return FALSE;
+        stabMap.selected = -1;            // a click elsewhere hides the preview (and does nothing else)
+        InvalidateRect(hWnd, NULL, FALSE);
+        return TRUE;
+    }
+    stabMap.selected = (stabMap.selected == hit) ? -1 : hit;
+    InvalidateRect(hWnd, NULL, FALSE);
+    return TRUE;
+}
+
+// The dot whose preview is shown: hovered, else pinned; -1 = none.
+static int stabilityMapShownDot(void)
+{
+    if (!stabMap.shown || simJobActive()) return -1;
+    int i = stabMap.hover >= 0 ? stabMap.hover : stabMap.selected;
+    return (i >= 0 && i < stabMap.done) ? i : -1;
+}
+
+static const RobotScene* stabilityMapSelectedScene(void)
+{
+    int i = stabilityMapShownDot();
+    return i >= 0 ? &stabMap.rest[i] : NULL;
+}
+
+// Stability Map markers, environment world space, on top of the scene.
+static void stabilityMapDrawWorld(void)
+{
+    if (!stabMap.shown || appMode != APP_MODE_SIMULATION) return;
+
+    UpdateProjection();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    float aspect = (float)glWindowWidth / (float)glWindowHeight;
+    float zoom = 1.0f / simCameraGetZoom();
+    float halfX, halfY, panX, panY;
+    if (aspect >= 1.0f) { halfX = aspect * zoom; halfY = zoom; }
+    else                { halfX = zoom; halfY = zoom / aspect; }
+    simCameraGetWorldPan(halfX, halfY, &panX, &panY);
+    glTranslatef(-panX, -panY, 0.0f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    float px = 2.0f * halfY / (float)glWindowHeight;     // one pixel in environment units
+    float dotPx = STABILITY_MAP_DOT_PX * uiScale();
+    if (dotPx < 4.0f) dotPx = 4.0f;
+    float rad = dotPx * px;
+    for (int i = 0; i < stabMap.done && i < stabMap.count; i++)
+    {
+        const RunResult* r = &stabMap.r[i];
+        if (r->outcome == RUN_NO_GROUND) continue;
+        float cr, cg, cb;
+        stabilityOutcomeColor(r->outcome, &cr, &cg, &cb);
+        float cx = r->markEx, cy = r->markEy + rad + 2.0f * px;    // sits on the ground
+        stabMap.dotSx[i] = (cx - panX + halfX) / (2.0f * halfX) * (float)glWindowWidth;
+        stabMap.dotSy[i] = (cy - panY + halfY) / (2.0f * halfY) * (float)glWindowHeight;
+        stabMap.dotR = dotPx;
+        if (i == stabilityMapShownDot())
+        {
+            glColor4f(0.0f, 0.0f, 0.0f, 1.0f);       // black ring around the clicked dot
+            glBegin(GL_TRIANGLE_FAN);
+            glVertex2f(cx, cy);
+            for (int s = 0; s <= 20; s++)
+                glVertex2f(cx + 1.6f * rad * cosf(s * 6.2831853f / 20), cy + 1.6f * rad * sinf(s * 6.2831853f / 20));
+            glEnd();
+        }
+        glColor4f(cr, cg, cb, 0.85f);
+        glBegin(GL_TRIANGLE_FAN);
+        glVertex2f(cx, cy);
+        for (int s = 0; s <= 20; s++)
+            glVertex2f(cx + rad * cosf(s * 6.2831853f / 20), cy + rad * sinf(s * 6.2831853f / 20));
+        glEnd();
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        glLineWidth(1.5f);
+        glBegin(GL_LINE_LOOP);
+        for (int s = 0; s < 20; s++)
+            glVertex2f(cx + rad * cosf(s * 6.2831853f / 20), cy + rad * sinf(s * 6.2831853f / 20));
+        glEnd();
+        glLineWidth(1.0f);
+    }
+}
+
+static int stabilityCount(RunOutcome o)
+{
+    int n = 0;
+    for (int i = 0; i < stabMap.done && i < stabMap.count; i++)
+        if (stabMap.r[i].outcome == o) n++;
+    return n;
+}
+
+// Legend / progress line for the Stability Map and the comparison, screen pixels.
+static void simJobDrawHud(void)
+{
+    if (appMode != APP_MODE_SIMULATION) return;
+    if (!stabMap.shown && !compare.computing) return;
+    int W = glWindowWidth, H = glWindowHeight;
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    char s[200];
+    int x = uiTextLeft(), y = H - 10 - uiLineH(), lh = uiLineH();
+    if (compare.computing)
+    {
+        snprintf(s, sizeof(s), "COMPARE ROBOTS: simulating %s (%d of 3) ...   any key or click cancels",
+                 compareNames[simJob.index < 3 ? simJob.index : 2], (simJob.index < 3 ? simJob.index : 2) + 1);
+        glColor4f(0.15f, 0.15f, 0.55f, 1.0f);
+        plotText(x, y, s);
+        return;
+    }
+    int st = 0, tp = 0, other = 0;
+    for (int i = 0; i < stabMap.done && i < stabMap.count; i++)
+    {
+        if (stabMap.r[i].outcome == RUN_STANDS) st++;
+        else if (stabMap.r[i].outcome == RUN_TOPPLES) tp++;
+        else if (stabMap.r[i].outcome != RUN_NO_GROUND) other++;
+    }
+    const char* name = stabMap.kind == ROBOT_KIND_ROCKY ? "Rocky" : stabMap.kind == ROBOT_KIND_STILO ? "Stilo" : "Semni";
+    if (simJob.kind == SIM_JOB_MAP)
+        snprintf(s, sizeof(s), "STABILITY MAP (%s): dropping %d of %d ...   any key or click cancels",
+                 name, stabMap.done + 1 > stabMap.count ? stabMap.count : stabMap.done + 1, stabMap.count);
+    else
+        snprintf(s, sizeof(s), "STABILITY MAP (%s, %d drops): %d stay standing, %d topple, %d other",
+                 name, stabMap.count, st, tp, other);
+    glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
+    plotText(x, y, s);
+    glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+    if (simJob.kind != SIM_JOB_MAP)
+        plotText(x, y - lh, uiSmall() ? "Hover a dot: where Rocky ends up." : "Hover a dot to see where the robot ends up from that drop; click it to keep it shown (click again or elsewhere to hide).");
+
+    // Legend, bottom left: a coloured dot and what it means
+    {
+        RunOutcome kinds[4] = { RUN_STANDS, RUN_TOPPLES, RUN_NO_REST, RUN_FELL_OFF };
+        int n = 0;
+        for (int k = 0; k < 4; k++)
+            if (k < 2 || stabilityCount(kinds[k]) > 0) n++;   // grey kinds only when they occur
+        float dotR = uiSmall() ? 4.0f : 6.0f;
+        float lx = 10.0f, ly = 90.0f + (float)((n - 1) * lh);
+        float boxW = uiSmall() ? 250.0f : 330.0f;
+        glColor4f(1.0f, 1.0f, 1.0f, 0.85f);
+        plotRect(lx - 4.0f, 84.0f - 6.0f, lx + boxW, ly + (float)lh + 6.0f + 4.0f);
+        glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
+        plotText((int)lx, (int)(ly + lh + 2), "Stability Map legend");
+        for (int k = 0; k < 4; k++)
+        {
+            if (k >= 2 && stabilityCount(kinds[k]) == 0) continue;
+            float cr, cg, cb;
+            stabilityOutcomeColor(kinds[k], &cr, &cg, &cb);
+            float cx = lx + dotR + 1.0f, cy = ly + 0.45f * (float)(lh - 6);
+            glColor4f(cr, cg, cb, 1.0f);
+            glBegin(GL_TRIANGLE_FAN);
+            glVertex2f(cx, cy);
+            for (int q = 0; q <= 16; q++) glVertex2f(cx + dotR * cosf(q * 6.2831853f / 16), cy + dotR * sinf(q * 6.2831853f / 16));
+            glEnd();
+            glColor4f(0.25f, 0.25f, 0.25f, 1.0f);
+            snprintf(s, sizeof(s), "%s  (%d)", stabilityLegendText(kinds[k]), stabilityCount(kinds[k]));
+            plotText((int)(lx + 2.0f * dotR + 8.0f), (int)ly, s);
+            ly -= (float)lh;
+        }
+    }
+
+    // Clicked dot: what happened there
+    if (stabilityMapShownDot() >= 0 && simJob.kind != SIM_JOB_MAP)
+    {
+        int sel = stabilityMapShownDot();
+        const RunResult* r = &stabMap.r[sel];
+        snprintf(s, sizeof(s), "Drop %d of %d: %s -- body turned %.1f deg, at rest after %.2f s (drawn on the ground there)",
+                 sel + 1, stabMap.count, runOutcomeText(r->outcome), r->tiltDeg, r->restS);
+        glColor4f(0.10f, 0.10f, 0.45f, 1.0f);
+        plotText(x, y - 2 * lh, s);
+    }
+    if (stabMap.kind == ROBOT_KIND_STILO)
+    {
+        glColor4f(0.75f, 0.35f, 0.0f, 1.0f);
+        plotText(x, y - 3 * lh, "Note: Stilo has no settle probes yet, so it only falls and lands -- it can never topple here.");
+    }
+}
+
+// Compare Robots: the window split into three panels, each showing the same
+// environment around the drop point with one robot's recorded run.
+static int compareFrameIndex(int k)
+{
+    if (compare.frameCount[k] <= 0) return -1;
+    float t = (GetTickCount() - compare.playStartTick) * simTimeScale;   // simulated ms
+    int i = (int)(t / SIMULATION_AUTO_GRAVITY_STEP_MS);
+    if (i >= compare.frameCount[k]) i = compare.frameCount[k] - 1;
+    return i;
+}
+
+static void renderCombinedFrameBody(BOOL finishFrame);
+
+static void compareRenderFrame(void)
+{
+    int W = glWindowWidth, H = glWindowHeight;
+    RobotScene live = app.robotScene;
+    float fx, fy;
+    simCameraGetWorldPan(1.0f, 1.0f, &fx, &fy);   // pan fractions, restored below
+
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // Each panel is drawn with a width:height of at least 1, like the whole
+    // window: the robot's and the environment's projections only agree
+    // with each other for such a shape (see robotPointToEnvWorld).
+    int pw = W / 3;
+    int ph = (H < pw) ? H : pw;
+    int py = (H - ph) / 2;
+
+    // Panel zoom: SIM_COMPARE_VIEW_HALF_WIDTH robot units from the centre to
+    // each side, times whatever the mouse wheel zoomed since the start.
+    float liveZoom = simCameraGetZoom();
+    float panelZoom = ROBOT_VIEW_HALF_EXTENT / (graphicsGetRobotScale() * SIM_COMPARE_VIEW_HALF_WIDTH);
+    if (compare.startZoom > 0.0f) panelZoom *= liveZoom / compare.startZoom;
+    simCameraZoom(panelZoom / liveZoom);
+    for (int k = 0; k < 3; k++)
+    {
+        int fi = compareFrameIndex(k);
+        if (fi < 0) continue;
+        app.robotScene = compare.frames[k][fi];
+
+        glWindowWidth = pw;
+        glWindowHeight = ph;
+        graphicsSetViewportOrigin(k * pw, py);
+        glViewport(k * pw, py, pw, ph);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(k * pw, py, pw, ph);
+        float robotHalfY = ROBOT_VIEW_HALF_EXTENT / (simCameraGetZoom() * graphicsGetRobotScale());
+        float robotHalfX = robotHalfY * (float)pw / (float)ph;
+        simCameraSetPanFraction(compare.centerRx / robotHalfX, compare.centerRy / robotHalfY);
+        renderCombinedFrameBody(FALSE);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glWindowWidth = W;
+    glWindowHeight = H;
+    graphicsSetViewportOrigin(0, 0);
+    glViewport(0, 0, W, H);
+    simCameraZoom(liveZoom / simCameraGetZoom());
+    simCameraSetPanFraction(fx, fy);
+    graphicsOnResize(W, H);   // mouse mapping back to the whole window
+    app.robotScene = live;
+
+    // Labels and dividers
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(0.6f, 0.6f, 0.6f, 1.0f);
+    glLineWidth(2.0f);
+    glBegin(GL_LINES);
+    for (int k = 1; k < 3; k++) { glVertex2f((float)(k * pw), 0.0f); glVertex2f((float)(k * pw), (float)H); }
+    glEnd();
+    glLineWidth(1.0f);
+    // Labels under each panel (the buttons sit at the top left), three
+    // lines; then one footer line at the bottom of the window.
+    char s[160];
+    int lh = uiLineH();
+    int labelY = py - lh - 2;
+    if (labelY < 3 * lh + 6) labelY = 3 * lh + 6;
+    float simT = (GetTickCount() - compare.playStartTick) * simTimeScale / 1000.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        int x = k * pw + 10;
+        const RunResult* r = &compare.r[k];
+        glColor4f(0.10f, 0.10f, 0.10f, 1.0f);
+        snprintf(s, sizeof(s), "%s   t = %.2f s", compareNames[k], simT);
+        plotText(x, labelY, s);
+        float endT = compare.frameCount[k] * SIMULATION_AUTO_GRAVITY_STEP_MS / 1000.0f;
+        if (r->outcome == RUN_NO_GROUND)
+        {
+            glColor4f(0.45f, 0.45f, 0.45f, 1.0f);
+            plotText(x, labelY - lh, "no ground below the drop point");
+        }
+        else if (simT >= endT)
+        {
+            if (r->outcome == RUN_STANDS)       glColor4f(0.10f, 0.55f, 0.15f, 1.0f);
+            else if (r->outcome == RUN_TOPPLES) glColor4f(0.80f, 0.10f, 0.10f, 1.0f);
+            else                                glColor4f(0.45f, 0.45f, 0.45f, 1.0f);
+            plotText(x, labelY - lh, runOutcomeText(r->outcome));
+            snprintf(s, sizeof(s), "turned %.1f deg, at rest after %.2f s", r->tiltDeg, r->restS);
+            plotText(x, labelY - 2 * lh, s);
+        }
+    }
+    glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+    plotText(10, 6, uiSmall() ? "COMPARE ROBOTS   Reset = replay   View menu = back"
+                              : "COMPARE ROBOTS: same environment, same drop point.   Reset = replay,   View > Compare Robots = back");
+}
+
+// ---- Record (Simulation, "Record" button) ----
+// Records what the canvas shows into RECORD_FOLDER: an animated GIF, or
+// with View > Record as PNG Image Sequence one PNG per frame in a folder of
+// its own. A frame is taken at most every RECORD_FRAME_MS, right before the
+// picture is shown; the GIF keeps the real time between frames. The GIF is
+// scaled down to at most RECORD_GIF_MAX_W pixels wide, the PNGs keep the
+// full window size. The buttons (Windows controls) are not in the picture,
+// and neither is the red "REC" marker, which is drawn after the capture.
+// Stops on the button, after RECORD_MAX_S, when the window size changes,
+// when Simulation is left and when the app closes.
+static void plotText(int x, int y, const char* s);   // Live Plots, below
+#define RECORD_FOLDER "Recordings"
+BOOL recordAsPng = FALSE;                  // View > Record as PNG Image Sequence
+static HWND hRecordBtn = NULL;
+static BOOL recording = FALSE;
+static GifWriter* recGif = NULL;
+static int recScale = 1, recW = 0, recH = 0, recWinW = 0, recWinH = 0, recFrames = 0;
+static DWORD recStartTick = 0, recLastCapture = 0;
+static unsigned char* recRgb = NULL;       // glReadPixels, bottom-up
+static unsigned char* recOut = NULL;       // top-down, scaled
+static char recPath[MAX_PATH] = "";
+
+static void recordStop(HWND hWnd, const char* why)
+{
+    if (!recording) return;
+    recording = FALSE;
+    int frames = recFrames;
+    if (recGif) frames = gifClose(recGif, GetTickCount() - recStartTick);
+    recGif = NULL;
+    free(recRgb); recRgb = NULL;
+    free(recOut); recOut = NULL;
+    if (hRecordBtn)
+    {
+        SendMessage(hRecordBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+        SetWindowTextW(hRecordBtn, L"Record");
+    }
+    snprintf(testStartToast, sizeof(testStartToast), "RECORDING SAVED (%d frames%s%s): %s",
+             frames, why ? ", " : "", why ? why : "", recPath);
+    testStartToastTick = GetTickCount();
+    printf("[RECORD] Saved %d frame(s) to %s%s%s\n", frames, recPath, why ? " -- " : "", why ? why : "");
+    if (hWnd) InvalidateRect(hWnd, NULL, FALSE);
+}
+
+static void recordStart(HWND hWnd)
+{
+    int W = glWindowWidth, H = glWindowHeight;
+    if (W < 8 || H < 8) return;
+    CreateDirectoryA(RECORD_FOLDER, NULL);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char stamp[64];
+    snprintf(stamp, sizeof(stamp), "RoboBuilder_%04d-%02d-%02d_%02d-%02d-%02d",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    recScale = 1;
+    if (!recordAsPng)
+        while (W / recScale > RECORD_GIF_MAX_W) recScale++;
+    recW = W / recScale;
+    recH = H / recScale;
+    recWinW = W;
+    recWinH = H;
+    recRgb = (unsigned char*)malloc((size_t)W * (size_t)H * 3);
+    recOut = (unsigned char*)malloc((size_t)recW * (size_t)recH * 3);
+
+    BOOL ok = (recRgb && recOut);
+    if (ok && recordAsPng)
+    {
+        snprintf(recPath, sizeof(recPath), RECORD_FOLDER "\\%s", stamp);
+        ok = CreateDirectoryA(recPath, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+    }
+    else if (ok)
+    {
+        snprintf(recPath, sizeof(recPath), RECORD_FOLDER "\\%s.gif", stamp);
+        recGif = gifOpen(recPath, recW, recH);
+        ok = (recGif != NULL);
+    }
+    if (!ok)
+    {
+        free(recRgb); recRgb = NULL;
+        free(recOut); recOut = NULL;
+        if (hRecordBtn) SendMessage(hRecordBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+        MessageBoxW(hWnd, L"The recording could not be started (file or memory).", L"Record", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    recording = TRUE;
+    recFrames = 0;
+    recStartTick = GetTickCount();
+    recLastCapture = recStartTick;
+    if (hRecordBtn)
+    {
+        SendMessage(hRecordBtn, BM_SETCHECK, BST_CHECKED, 0);
+        SetWindowTextW(hRecordBtn, L"Stop Recording");
+    }
+    printf("[RECORD] Recording %s (%d x %d)\n", recPath, recW, recH);
+}
+
+// Right before SwapBuffers: the finished picture is in the back buffer.
+static void recordCaptureFrame(void)
+{
+    if (!recording) return;
+    DWORD now = GetTickCount();
+    if (glWindowWidth != recWinW || glWindowHeight != recWinH) { recordStop(hWndGL, "window size changed"); return; }
+    if (now - recStartTick > (DWORD)RECORD_MAX_S * 1000) { recordStop(hWndGL, "time limit reached"); return; }
+    if (recFrames > 0 && now - recLastCapture < RECORD_FRAME_MS) return;
+    recLastCapture = now;
+
+    int W = recWinW, H = recWinH, s = recScale;
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadBuffer(GL_BACK);
+    glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, recRgb);
+    for (int y = 0; y < recH; y++)
+    {
+        unsigned char* d = recOut + (size_t)y * recW * 3;
+        for (int x = 0; x < recW; x++, d += 3)
+        {
+            int r = 0, g = 0, b = 0;
+            for (int yy = 0; yy < s; yy++)
+            {
+                const unsigned char* q = recRgb + ((size_t)(H - 1 - (y * s + yy)) * W + (size_t)x * s) * 3;
+                for (int xx = 0; xx < s; xx++, q += 3) { r += q[0]; g += q[1]; b += q[2]; }
+            }
+            d[0] = (unsigned char)(r / (s * s));
+            d[1] = (unsigned char)(g / (s * s));
+            d[2] = (unsigned char)(b / (s * s));
+        }
+    }
+    if (recGif)
+        gifAddFrame(recGif, recOut, now - recStartTick);
+    else
+    {
+        char f[MAX_PATH + 32];
+        snprintf(f, sizeof(f), "%s\\frame_%05d.png", recPath, recFrames);
+        if (!pngWriteRGB(f, recOut, recW, recH)) { recordStop(hWndGL, "could not write a frame"); return; }
+    }
+    recFrames++;
+}
+
+// Red dot + elapsed time, top centre (drawn after the capture, not recorded).
+static void recordDrawIndicator(void)
+{
+    if (!recording) return;
+    int W = glWindowWidth, H = glWindowHeight;
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    DWORD ms = GetTickCount() - recStartTick;
+    float cx = W * 0.5f - 70.0f, cy = H - 22.0f;
+    glColor4f(0.85f, 0.05f, 0.05f, ((ms / 500) % 2) ? 0.45f : 1.0f);
+    glBegin(GL_TRIANGLE_FAN);
+    for (int i = 0; i <= 24; i++)
+        glVertex2f(cx + 7.0f * cosf(i * 6.2831853f / 24), cy + 7.0f * sinf(i * 6.2831853f / 24));
+    glEnd();
+    char s[80];
+    snprintf(s, sizeof(s), "REC %lu:%02lu  (%d frames, %s)", (unsigned long)(ms / 60000), (unsigned long)(ms / 1000 % 60),
+             recFrames, recGif ? "GIF" : "PNG");
+    glColor4f(0.85f, 0.05f, 0.05f, 1.0f);
+    plotText((int)cx + 14, (int)cy - 5, s);
+}
+
+// ---- Live Plots (Simulation, "Live Plots" button) ----
+// While Auto Gravity runs, every simulation step records the body angle,
+// the robot's joint angles and the height of its centre of mass above the
+// ground below it. A panel in the bottom-right corner draws the last
+// PLOT_WINDOW_S seconds of simulated time. Angles are shown in -180..180
+// at the start and then followed continuously (no jump at +-180).
+#define PLOT_MAX_SAMPLES 4096
+#define PLOT_SERIES 3
+typedef struct { float t; float v[PLOT_SERIES]; float comMm; } PlotSample;
+static PlotSample plotBuf[PLOT_MAX_SAMPLES];
+static int plotFirst = 0, plotCount = 0;
+static double plotTimeS = 0.0;            // simulated seconds since the plot was cleared
+static int plotKind = -1;                 // robot kind the samples belong to
+static float plotLastRaw[PLOT_SERIES], plotValue[PLOT_SERIES];
+BOOL livePlotsEnabled = TRUE;
+static HWND hLivePlotsBtn = NULL;
+
+static void plotClear(void)
+{
+    plotFirst = 0;
+    plotCount = 0;
+    plotTimeS = 0.0;
+    plotKind = -1;
+}
+
+// Body angle + joint angles of the active robot; returns how many, names in names[].
+static int plotJointValues(float* out, const char** names)
+{
+    const RobotScene* s = &app.robotScene;
+    if (s->activeKind == ROBOT_KIND_ROCKY)
+    {
+        out[0] = s->rocky.angle;  names[0] = "body";
+        out[1] = s->rocky.kneeAngle; names[1] = "knee";
+        return 2;
+    }
+    if (s->activeKind == ROBOT_KIND_STILO)
+    {
+        out[0] = s->stilo.angle;  names[0] = "body";
+        out[1] = s->stilo.hip1Angle; names[1] = "hip 1";
+        out[2] = s->stilo.hip2Angle; names[2] = "hip 2";
+        return 3;
+    }
+    out[0] = s->robot.angle;    names[0] = "body";
+    out[1] = s->robot.hipAngle; names[1] = "hip";
+    out[2] = s->robot.kneeAngle; names[2] = "knee";
+    return 3;
+}
+
+// Centre of mass height above the ground straight below it, in mm (the
+// same mm scale as the "Size" readout). Nothing below: height to the end
+// of the search, which reads as "very high".
+static float plotComHeightMm(void)
+{
+    PointF com = computeSimulationMassCenterWorld(&app);
+    float ground = simFindGroundBelowRobotPoint(com);
+    float mmPerUnit = MM_PER_WORLD_UNIT * graphicsGetRobotScale();
+    return (com.y - ground) * mmPerUnit;
+}
+
+// Called once per Auto Gravity step (simMs = simulated time of that step).
+static void plotSample(float simMs)
+{
+    if (appMode != APP_MODE_SIMULATION) return;
+    if (plotKind != (int)app.robotScene.activeKind) { plotClear(); plotKind = (int)app.robotScene.activeKind; }
+
+    float raw[PLOT_SERIES] = { 0 };
+    const char* names[PLOT_SERIES];
+    int n = plotJointValues(raw, names);
+    for (int k = 0; k < n; k++)
+    {
+        if (plotCount == 0)
+        {
+            float a = fmodf(raw[k], 360.0f);
+            if (a > 180.0f) a -= 360.0f;
+            if (a <= -180.0f) a += 360.0f;
+            plotValue[k] = a;
+        }
+        else
+        {
+            float d = fmodf(raw[k] - plotLastRaw[k], 360.0f);
+            if (d > 180.0f) d -= 360.0f;
+            if (d < -180.0f) d += 360.0f;
+            plotValue[k] += d;
+        }
+        plotLastRaw[k] = raw[k];
+    }
+
+    plotTimeS += simMs / 1000.0;
+    PlotSample* p;
+    if (plotCount < PLOT_MAX_SAMPLES) p = &plotBuf[(plotFirst + plotCount++) % PLOT_MAX_SAMPLES];
+    else { p = &plotBuf[plotFirst]; plotFirst = (plotFirst + 1) % PLOT_MAX_SAMPLES; }
+    p->t = (float)plotTimeS;
+    // Stored wrapped to -180..180 deg (Jesen: a knee turned more than once
+    // read 412.7); plotChart breaks the line where it jumps across +-180.
+    for (int k = 0; k < PLOT_SERIES; k++)
+    {
+        float a = (k < n) ? fmodf(plotValue[k], 360.0f) : 0.0f;
+        if (a > 180.0f) a -= 360.0f;
+        if (a <= -180.0f) a += 360.0f;
+        p->v[k] = a;
+    }
+    p->comMm = plotComHeightMm();
+}
+
+static void plotText(int x, int y, const char* s)
+{
+    glRasterPos2i(x, y);
+    glPushAttrib(GL_LIST_BIT);
+    glListBase((uiSmall() ? uiSmallFontBase : fontBase) - 32);   // small font in a small window
+    glCallLists((GLsizei)strlen(s), GL_UNSIGNED_BYTE, s);
+    glPopAttrib();
+}
+
+static void plotRect(float x0, float y0, float x1, float y1)
+{
+    glBegin(GL_QUADS);
+        glVertex2f(x0, y0); glVertex2f(x1, y0);
+        glVertex2f(x1, y1); glVertex2f(x0, y1);
+    glEnd();
+}
+
+static const float plotColors[4][3] = {
+    { 0.15f, 0.35f, 0.85f },   // body
+    { 0.90f, 0.45f, 0.05f },   // joint 1
+    { 0.10f, 0.60f, 0.25f },   // joint 2
+    { 0.60f, 0.20f, 0.70f },   // centre of mass height
+};
+
+// One chart: series 0..nSeries-1 (or the COM height when com is TRUE) over
+// the time window t0..t1, inside the pixel box x,y,w,h.
+static void plotChart(float x, float y, float w, float h, float t0, float t1,
+                      int nSeries, BOOL com, const char* unit)
+{
+    float lo = 1e30f, hi = -1e30f;
+    for (int i = 0; i < plotCount; i++)
+    {
+        const PlotSample* p = &plotBuf[(plotFirst + i) % PLOT_MAX_SAMPLES];
+        if (p->t < t0) continue;
+        for (int k = 0; k < (com ? 1 : nSeries); k++)
+        {
+            float v = com ? p->comMm : p->v[k];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    }
+    if (lo > hi) { lo = 0.0f; hi = 1.0f; }
+    float minSpan = com ? 2.0f : 4.0f;
+    if (hi - lo < minSpan) { float c = 0.5f * (hi + lo); lo = c - 0.5f * minSpan; hi = c + 0.5f * minSpan; }
+    float pad = 0.08f * (hi - lo);
+    lo -= pad; hi += pad;
+
+    // frame + zero line
+    glColor4f(0.97f, 0.97f, 0.97f, 1.0f);
+    plotRect(x, y, x + w, y + h);
+    glColor4f(0.75f, 0.75f, 0.75f, 1.0f);
+    glBegin(GL_LINE_LOOP);
+        glVertex2f(x, y); glVertex2f(x + w, y); glVertex2f(x + w, y + h); glVertex2f(x, y + h);
+    glEnd();
+    if (lo < 0.0f && hi > 0.0f)
+    {
+        float zy = y + h * (0.0f - lo) / (hi - lo);
+        glColor4f(0.80f, 0.80f, 0.80f, 1.0f);
+        glBegin(GL_LINES); glVertex2f(x, zy); glVertex2f(x + w, zy); glEnd();
+    }
+
+    // scale labels (top / bottom value), left of the chart
+    char s[48];
+    glColor4f(0.40f, 0.40f, 0.40f, 1.0f);
+    int lw = uiSmall() ? 38 : PLOT_LABEL_W_PX, th = uiLineH() - 6;
+    snprintf(s, sizeof(s), "%.1f", hi); plotText((int)x - lw + 2, (int)(y + h) - th, s);
+    snprintf(s, sizeof(s), "%.1f", lo); plotText((int)x - lw + 2, (int)y, s);
+    if (h > 3 * th) plotText((int)x - lw + 2, (int)(y + 0.5f * h) - th / 2, unit);
+
+    // lines
+    glEnable(GL_SCISSOR_TEST);
+    glScissor((GLint)x, (GLint)y, (GLsizei)w + 1, (GLsizei)h + 1);
+    glLineWidth(2.0f);
+    for (int k = 0; k < (com ? 1 : nSeries); k++)
+    {
+        const float* c = plotColors[com ? 3 : k];
+        glColor4f(c[0], c[1], c[2], 1.0f);
+        glBegin(GL_LINE_STRIP);
+        float prev = 0.0f;
+        BOOL havePrev = FALSE;
+        for (int i = 0; i < plotCount; i++)
+        {
+            const PlotSample* p = &plotBuf[(plotFirst + i) % PLOT_MAX_SAMPLES];
+            if (p->t < t0 - 0.1f) continue;
+            float v = com ? p->comMm : p->v[k];
+            if (!com && havePrev && fabsf(v - prev) > 180.0f) { glEnd(); glBegin(GL_LINE_STRIP); }   // wrapped across +-180
+            prev = v; havePrev = TRUE;
+            glVertex2f(x + w * (p->t - t0) / (t1 - t0), y + h * (v - lo) / (hi - lo));
+        }
+        glEnd();
+    }
+    glLineWidth(1.0f);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+// Panel in the bottom-right corner, screen pixels. Called near the end of
+// the frame, so it is drawn over the scene.
+static void plotDraw(void)
+{
+    if (!livePlotsEnabled || appMode != APP_MODE_SIMULATION) return;
+
+    int W = glWindowWidth, H = glWindowHeight;
+    // Size follows the window: PLOT_PANEL_W_FRAC/H_FRAC of it, between the
+    // _MIN_ and the full PLOT_PANEL_W_PX/H_PX size.
+    float pw = W * PLOT_PANEL_W_FRAC, ph = H * PLOT_PANEL_H_FRAC;
+    if (pw > PLOT_PANEL_W_PX) pw = PLOT_PANEL_W_PX;
+    if (ph > PLOT_PANEL_H_PX) ph = PLOT_PANEL_H_PX;
+    if (pw < PLOT_PANEL_MIN_W_PX) pw = PLOT_PANEL_MIN_W_PX;
+    if (ph < PLOT_PANEL_MIN_H_PX) ph = PLOT_PANEL_MIN_H_PX;
+    float px = W - pw - 8.0f, py = 58.0f;    // clear of the Pixel/Zoom readout in the corner
+    if (stabMap.shown) py = H - 84.0f - ph;  // Stability Map: top right, so the dots along the ground stay clickable
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    glColor4f(1.0f, 1.0f, 1.0f, 0.90f);
+    plotRect(px, py, px + pw, py + ph);
+    glColor4f(0.55f, 0.55f, 0.55f, 1.0f);
+    glBegin(GL_LINE_LOOP);
+        glVertex2f(px, py); glVertex2f(px + pw, py); glVertex2f(px + pw, py + ph); glVertex2f(px, py + ph);
+    glEnd();
+
+    // The chart stretches over everything recorded until PLOT_WINDOW_S is
+    // reached, then scrolls.
+    float t1 = (float)plotTimeS;
+    if (t1 < 1.0f) t1 = 1.0f;
+    float t0 = t1 - PLOT_WINDOW_S;
+    if (t0 < 0.0f) t0 = 0.0f;
+
+    float vals[PLOT_SERIES] = { 0 };
+    const char* names[PLOT_SERIES];
+    int n = plotJointValues(vals, names);
+    const PlotSample* last = plotCount ? &plotBuf[(plotFirst + plotCount - 1) % PLOT_MAX_SAMPLES] : NULL;
+
+    BOOL compact = uiSmall();
+    float m = compact ? 6.0f : 10.0f, top = py + ph;
+    float lineH = (float)uiLineH(), labelW = compact ? 38.0f : (float)PLOT_LABEL_W_PX;
+    char s[96];
+    glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
+    snprintf(s, sizeof(s), compact ? "LIVE PLOTS  t %.2f ... %.2f s" : "LIVE PLOTS    simulated time %.2f ... %.2f s", t0, t1);
+    plotText((int)(px + m), (int)(top - lineH), s);
+
+    // joint angles
+    float cx0 = px + m + labelW, cw = pw - 2 * m - labelW;
+    float avail = ph - (lineH + 10.0f) - 2 * lineH - 8.0f - m;
+    float angH = avail * 0.58f, comH = avail * 0.42f;
+    float ay = top - (lineH + 10.0f) - angH;
+    plotChart(cx0, ay, cw, angH, t0, t1, n, FALSE, "deg");
+    int lx = (int)(px + m);
+    for (int k = 0; k < n; k++)
+    {
+        glColor4f(plotColors[k][0], plotColors[k][1], plotColors[k][2], 1.0f);
+        snprintf(s, sizeof(s), compact ? "%s %.1f" : "%s %.1f deg", names[k], last ? last->v[k] : 0.0f);
+        plotText(lx, (int)(ay - lineH), s);
+        lx += (int)((pw - 2 * m) / 3.0f);
+    }
+
+    // centre of mass height
+    float cy = ay - lineH - 8.0f - comH;
+    plotChart(cx0, cy, cw, comH, t0, t1, 1, TRUE, "mm");
+    glColor4f(plotColors[3][0], plotColors[3][1], plotColors[3][2], 1.0f);
+    snprintf(s, sizeof(s), compact ? "COM height %.1f mm" : "centre of mass height above ground %.1f mm", last ? last->comMm : 0.0f);
+    plotText((int)(px + m), (int)(cy - lineH), s);
+
+    if (plotCount == 0)
+    {
+        glColor4f(0.45f, 0.45f, 0.45f, 1.0f);
+        plotText((int)(cx0 + 8), (int)(ay + angH * 0.5f) + 6, compact ? "waiting for Shift+G" : "waiting for Auto Gravity (Shift+G)");
+    }
+}
+
+// Re-lays out the Simulation button column for the current window size
+// (called on WM_SIZE): smaller buttons and font in a small window.
+static void layoutSimButtons(void)
+{
+    // Only these three are shown; Slow Motion, Save/Load Start, Live Plots
+    // and Compare Robots live in the File / View menus.
+    HWND btns[4] = { hResetBtn, hRecordBtn, hStabilityMapBtn, hPoseMapBtn };
+    int x, w, h, gap;
+    simButtonGeometry(&x, &w, &h, &gap);
+    HFONT font = uiSmall() ? uiSmallButtonFont : NULL;   // NULL = the buttons' normal font
+    for (int i = 0; i < 4; i++)
+    {
+        if (!btns[i]) continue;
+        SendMessage(btns[i], WM_SETFONT, (WPARAM)font, FALSE);
+        SetWindowPos(btns[i], NULL, x, 10 + i * (h + gap), w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(btns[i], NULL, TRUE);
+    }
+}
 
 void renderCombinedFrame(void)
 {
+    if (compare.showing && appMode == APP_MODE_SIMULATION)
+    {
+        compareRenderFrame();       // three panels (Compare Robots)
+        recordCaptureFrame();
+        recordDrawIndicator();
+        SwapBuffers(hDC);
+        return;
+    }
     motionBegin();     // swaps the smoothly moving pose in (View > Smooth Motion)
-    renderCombinedFrameBody();
+    renderCombinedFrameBody(TRUE);
     motionEnd();       // real pose back before anything else runs
 }
 
-static void renderCombinedFrameBody(void)
+// finishFrame FALSE: only the scene, for one Compare Robots panel (no
+// screen overlays, no SwapBuffers).
+static void renderCombinedFrameBody(BOOL finishFrame)
 {
     glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -8585,12 +10498,31 @@ static void renderCombinedFrameBody(void)
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         double perfT0 = perfNowMs();
-        renderRobotScene(&app, robotDimAmount, massCenterDropStopY);
+        // Resting Pose Map: a hovered cell's resting pose is drawn, the live robot faded under it
+        const RobotScene* poseGhost = NULL;
+        if (simulationActive && finishFrame && !compare.showing)
+        {
+            poseMapUpdateHover();
+            stabilityMapUpdateHover();
+            poseGhost = poseMapHoverScene();
+            if (!poseGhost) poseGhost = stabilityMapSelectedScene();
+        }
+        renderRobotScene(&app, poseGhost ? 0.85f : robotDimAmount, massCenterDropStopY);
+        if (poseGhost)
+        {
+            RobotScene live = app.robotScene;
+            app.robotScene = *poseGhost;
+            PointF gc = computeSimulationMassCenterWorld(&app);
+            renderRobotScene(&app, 0.0f, simFindGroundBelowRobotPoint(gc));
+            app.robotScene = live;
+        }
         perfRobotMs = perfNowMs() - perfT0;
 
         // ...ArcSpline on top
         perfT0 = perfNowMs();
+        canvasSkipHud = !finishFrame;
         canvasRenderFrame(canvasDimAmount);
+        canvasSkipHud = FALSE;
         perfCanvasMs = perfNowMs() - perfT0;
 
         // Contact dots (plain C toggle) -- drawn LAST, after BOTH the
@@ -8642,6 +10574,14 @@ static void renderCombinedFrameBody(void)
     // it. A [PERF] line dominated by this instead of robot/canvas/dots
     // would point at vsync/driver/GPU load rather than anything in this
     // app's own per-frame logic.
+    if (!finishFrame) return;
+    stabilityMapDrawWorld();   // Stability Map markers (no-op when off)
+    simJobDrawHud();           // Stability Map legend / progress
+    poseMapDrawHud();          // Resting Pose Map strips (no-op when off)
+    plotDraw();         // Live Plots panel (no-op when off / not in Simulation)
+    recordCaptureFrame();   // Record: take this frame (no-op unless recording)
+    recordDrawIndicator();  // red REC marker, after the capture so it isn't in the recording
+
     double perfSwapStart = perfNowMs();
     SwapBuffers(hDC);
     double perfSwapMs = perfNowMs() - perfSwapStart;
@@ -9119,6 +11059,10 @@ static void loadTestStartFile(HWND hWnd, const char* path)
     semniJointHoldE = semniJointHoldQ = FALSE;
     KillTimer(hWnd, SEMNI_JOINT_HOLD_TIMER_ID);
     resetSimulationRunState();
+    plotClear();
+    stabilityMapClear(hWnd);   // drawn for the old environment
+    poseMapClear(hWnd);
+    compareLeave(hWnd);
 
     simTimeScale = t.slowMotion ? SIMULATION_SLOW_MOTION_SCALE : 1.0f;
     if (hSlowMotionBtn)
@@ -9186,6 +11130,19 @@ static void loadTestStartIntoSimulation(HWND hWnd)
 
 LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    // Stability Map / Compare Robots: a key or a click into the canvas
+    // cancels a run in progress or leaves the comparison (and does nothing else).
+    if ((simJobActive() || compare.showing)
+        && (msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_SIZE))
+    {
+        if (simJobActive()) simJobCancel(hWnd);
+        if (compare.showing && msg != WM_SIZE) compareLeave(hWnd);
+        if (msg != WM_SIZE) return 0;
+    }
+    // Stability Map: a click on a dot shows where that drop ended
+    if (msg == WM_LBUTTONDOWN && stabilityMapClick(hWnd, (short)LOWORD(lParam), (short)HIWORD(lParam)))
+        return 0;
+
     switch(msg)
     {
     case WM_CREATE:
@@ -9225,6 +11182,7 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         wglUseFontBitmaps(hDC, 32, 145, fontBase);
         SelectObject(hDC, hOldFont);
         DeleteObject(hFont);
+        uiInitSmallFont(hDC);   // overlays in a small window (uiSmall)
 
         UpdateProjection();
         glLoadIdentity();
@@ -9263,6 +11221,33 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             10, 112, 120, 28, hWnd, (HMENU)ID_LOAD_TEST_START,
                             GetModuleHandle(NULL), NULL);
 
+        // Live Plots toggle -- below Load Start, same toggle style as Slow Motion.
+        hLivePlotsBtn = CreateWindowEx(0, L"BUTTON", L"Live Plots",
+                            WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE,
+                            10, 146, 120, 28, hWnd, (HMENU)ID_LIVE_PLOTS,
+                            GetModuleHandle(NULL), NULL);
+        SendMessage(hLivePlotsBtn, BM_SETCHECK, livePlotsEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        // Stability Map / Compare Robots toggles -- below Record.
+        hStabilityMapBtn = CreateWindowEx(0, L"BUTTON", L"Stability Map",
+                            WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE,
+                            10, 214, 120, 28, hWnd, (HMENU)ID_STABILITY_MAP,
+                            GetModuleHandle(NULL), NULL);
+        hPoseMapBtn = CreateWindowEx(0, L"BUTTON", L"Resting Pose Map",
+                            WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE,
+                            10, 248, 120, 28, hWnd, (HMENU)ID_POSE_MAP,
+                            GetModuleHandle(NULL), NULL);
+        hCompareBtn = CreateWindowEx(0, L"BUTTON", L"Compare Robots",
+                            WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE,
+                            10, 248, 120, 28, hWnd, (HMENU)ID_COMPARE_ROBOTS,
+                            GetModuleHandle(NULL), NULL);
+
+        // Record toggle -- below Live Plots (recordStart/recordStop).
+        hRecordBtn = CreateWindowEx(0, L"BUTTON", L"Record",
+                            WS_CHILD | BS_AUTOCHECKBOX | BS_PUSHLIKE,
+                            10, 180, 120, 28, hWnd, (HMENU)ID_RECORD,
+                            GetModuleHandle(NULL), NULL);
+
         // "Probe 2 Settle" toggle button (top-right) removed by request --
         // same approach as the Walk button just below: hProbe2ToggleBtn is
         // left NULL (never created). Every other use of it in this file is
@@ -9296,6 +11281,12 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // other way (e.g. switching Design Mode from the menu) without going
         // through the mode-switch cleanup in WM_COMMAND -- defensive, since
         // it wouldn't make sense to keep running outside Simulation.
+        if (wParam == SIM_JOB_TIMER_ID)
+        {
+            simJobSlice(hWnd);
+            return 0;
+        }
+
         if (wParam == AUTO_GRAVITY_TIMER_ID)
         {
             if (appMode == APP_MODE_SIMULATION)
@@ -9618,6 +11609,7 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (glWindowHeight == 0) glWindowHeight = 1;
         glViewport(0, 0, glWindowWidth, glWindowHeight);
         UpdateProjection();
+        if (wParam != SIZE_MINIMIZED) layoutSimButtons();   // button column follows the window size
 
         // Keep hProbe2ToggleBtn pinned to the top-right corner as the
         // window is resized -- unlike Reset/Slow Motion/Walk's fixed
@@ -9950,6 +11942,25 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // rotate, and same "let Windows' own auto-repeat handle holding
         // the key down" treatment as plain G above (a continuous rotate
         // needs no repeat/timer bookkeeping here).
+        //
+        // R: release Rocky's knee motor (like cutting the servo's power) --
+        // clears rockyMotorHold so Probe 2 swings the knee passively again,
+        // without the full Reset. E/Q takes hold again on the next press.
+        if (wParam == 'R' && appMode == APP_MODE_SIMULATION && app.robotScene.activeKind == ROBOT_KIND_ROCKY
+            && !(lParam & 0x40000000))
+        {
+            if (rockyMotorHold)
+            {
+                rockyMotorHold = FALSE;
+                rockyKneeHoldE = rockyKneeHoldQ = FALSE;
+                rockyKneeSettleSuppressed = FALSE;
+                printf("[MOTOR] knee motor released (R): the knee swings freely again\n");
+                reviveRockyBodyProbeStepSizes(hWnd);   // let Probe 2 settle the knee now
+                InvalidateRect(hWnd, NULL, FALSE);
+            }
+            return 0;
+        }
+
         if ((wParam == 'E' || wParam == 'Q') && appMode == APP_MODE_SIMULATION && app.robotScene.activeKind == ROBOT_KIND_ROCKY)
         {
             // E/Q's entire job is bending the knee -- with the leg removed
@@ -10865,8 +12876,64 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	    }
 	    return 0;
 	}
+	case WM_INITMENUPOPUP:
+	{
+	    // Checkmarks and greying for the Simulation items in File and View
+	    // (main.c), read from the hidden buttons that hold the state.
+	    HMENU m = (HMENU)wParam;
+	    UINT en = MF_BYCOMMAND | (appMode == APP_MODE_SIMULATION ? MF_ENABLED : MF_GRAYED);
+	    HWND tb[3] = { hSlowMotionBtn, hLivePlotsBtn, hCompareBtn };
+	    UINT ids[3] = { ID_SLOW_MOTION, ID_LIVE_PLOTS, ID_COMPARE_ROBOTS };
+	    for (int i = 0; i < 3; i++)
+	    {
+	        BOOL on = tb[i] && SendMessage(tb[i], BM_GETCHECK, 0, 0) == BST_CHECKED;
+	        CheckMenuItem(m, ids[i], MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+	        EnableMenuItem(m, ids[i], en);
+	    }
+	    CheckMenuItem(m, ID_POSE_MAP, MF_BYCOMMAND | (poseMap.shown ? MF_CHECKED : MF_UNCHECKED));
+	    EnableMenuItem(m, ID_POSE_MAP, en);
+	    EnableMenuItem(m, ID_SAVE_TEST_START, en);
+	    EnableMenuItem(m, ID_LOAD_TEST_START, en);
+	    return 0;
+	}
 	case WM_COMMAND:
 	{
+	    // Slow Motion, Live Plots and Compare Robots are View menu items now;
+	    // their hidden buttons still hold the on/off state, so a menu click
+	    // (lParam 0) flips the button first, as a real click would.
+	    if (lParam == 0 && appMode == APP_MODE_SIMULATION)
+	    {
+	        HWND tb = LOWORD(wParam) == ID_SLOW_MOTION    ? hSlowMotionBtn
+	                : LOWORD(wParam) == ID_LIVE_PLOTS     ? hLivePlotsBtn
+	                : LOWORD(wParam) == ID_COMPARE_ROBOTS ? hCompareBtn : NULL;
+	        if (tb)
+	            SendMessage(tb, BM_SETCHECK,
+	                        SendMessage(tb, BM_GETCHECK, 0, 0) == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED, 0);
+	    }
+
+	    // A Stability Map / Compare Robots run in progress, or the comparison
+	    // on screen, ends with any command that isn't a display setting.
+	    if (simJobActive() || compare.showing)
+	    {
+	        WORD id = LOWORD(wParam);
+	        BOOL harmless = id == ID_LIVE_PLOTS || id == ID_RECORD || id == ID_RECORD_PNG
+	                     || id == ID_STABILITY_MAP || id == ID_COMPARE_ROBOTS || id == ID_SLOW_MOTION || id == ID_POSE_MAP
+	                     || id == ID_TOGGLE_SHOW_FPS || id == ID_TOGGLE_SMOOTH_MOTION || id == ID_TOGGLE_SIM_LOG
+	                     || id == ID_TOGGLE_FPS_LOG || id == ID_HELP || id == ID_ABOUT
+	                     || id == ID_TOGGLE_HIDE_INACTIVE || id == ID_DEBUG_LOG_MENU;
+	        if (id == ID_RESET_ROBOT && compare.showing && !simJobActive())
+	        {
+	            compare.playStartTick = GetTickCount();   // Reset replays the comparison
+	            SetFocus(hWnd);
+	            return 0;
+	        }
+	        if (!harmless)
+	        {
+	            if (simJobActive()) simJobCancel(hWnd);
+	            if (compare.showing) compareLeave(hWnd);
+	        }
+	    }
+
 	    if (LOWORD(wParam) == ID_UPLOAD)
 	    {
 	        RunUploadPipeline();
@@ -10946,6 +13013,7 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 	            SIM_LOG("[RESET] robot restored to its Simulation-start pose (kind=%d)\n", app.robotScene.activeKind);
 	        }
+	        plotClear();   // Live Plots start over with the run
 
 	        // Reset also resets the VIEW: 100% zoom, centered on the robot
 	        // (its center of mass, the same point the green mass-center line
@@ -10958,6 +13026,62 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	        InvalidateRect(hWnd, NULL, FALSE);
 
 	        // Same reasoning as ID_SLOW_MOTION's SetFocus just above.
+	        SetFocus(hWnd);
+	    }
+	    else if (LOWORD(wParam) == ID_RECORD)
+	    {
+	        if (recording) recordStop(hWnd, NULL);
+	        else if (appMode == APP_MODE_SIMULATION) recordStart(hWnd);
+	        else SendMessage(hRecordBtn, BM_SETCHECK, BST_UNCHECKED, 0);
+	        InvalidateRect(hWnd, NULL, FALSE);
+	        SetFocus(hWnd);
+	    }
+	    else if (LOWORD(wParam) == ID_RECORD_PNG)
+	    {
+	        recordAsPng = !recordAsPng;
+	        CheckMenuItem(GetSubMenu(GetMenu(hWnd), 2), ID_RECORD_PNG,
+	                      MF_BYCOMMAND | (recordAsPng ? MF_CHECKED : MF_UNCHECKED));
+	    }
+	    else if (LOWORD(wParam) == ID_STABILITY_MAP)
+	    {
+	        BOOL on = (SendMessage(hStabilityMapBtn, BM_GETCHECK, 0, 0) == BST_CHECKED);
+	        if (on && appMode == APP_MODE_SIMULATION)
+	        {
+	            if (compare.showing || compare.computing) compareLeave(hWnd);
+	            if (simJobActive()) simJobCancel(hWnd);
+	            stabilityMapStart(hWnd);
+	        }
+	        else
+	            stabilityMapClear(hWnd);
+	        InvalidateRect(hWnd, NULL, FALSE);
+	        SetFocus(hWnd);
+	    }
+	    else if (LOWORD(wParam) == ID_POSE_MAP)
+	    {
+	        if (poseMap.shown) poseMapClear(hWnd);
+	        else if (appMode == APP_MODE_SIMULATION) poseMapStart(hWnd);
+	        poseMapSyncBtn();
+	        InvalidateRect(hWnd, NULL, FALSE);
+	        SetFocus(hWnd);
+	    }
+	    else if (LOWORD(wParam) == ID_COMPARE_ROBOTS)
+	    {
+	        BOOL on = (SendMessage(hCompareBtn, BM_GETCHECK, 0, 0) == BST_CHECKED);
+	        if (on && appMode == APP_MODE_SIMULATION)
+	        {
+	            if (simJobActive()) simJobCancel(hWnd);
+	            poseMapClear(hWnd);
+	            compareStart(hWnd);
+	        }
+	        else
+	            compareLeave(hWnd);
+	        InvalidateRect(hWnd, NULL, FALSE);
+	        SetFocus(hWnd);
+	    }
+	    else if (LOWORD(wParam) == ID_LIVE_PLOTS)
+	    {
+	        livePlotsEnabled = (SendMessage(hLivePlotsBtn, BM_GETCHECK, 0, 0) == BST_CHECKED);
+	        InvalidateRect(hWnd, NULL, FALSE);
 	        SetFocus(hWnd);
 	    }
 	    else if (LOWORD(wParam) == ID_SAVE_TEST_START && appMode == APP_MODE_SIMULATION)
@@ -11272,11 +13396,11 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	        {
 	            if (appMode == APP_MODE_SIMULATION)
 	            {
-	                ShowWindow(hSlowMotionBtn, SW_SHOW);
+	                // Button stays hidden: View > Slow Motion toggles it (its
+	                // check state is still the on/off state).
 	            }
 	            else
 	            {
-	                ShowWindow(hSlowMotionBtn, SW_HIDE);
 	                SendMessage(hSlowMotionBtn, BM_SETCHECK, BST_CHECKED, 0);
 	                simTimeScale = SIMULATION_SLOW_MOTION_SCALE;
 	            }
@@ -11315,10 +13439,21 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	        {
 	            ShowWindow(hResetBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
 	        }
-	        if (hSaveStartBtn)
-	            ShowWindow(hSaveStartBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
-	        if (hLoadStartBtn)
-	            ShowWindow(hLoadStartBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
+	        // Save Start, Load Start, Live Plots and Compare Robots are menu
+	        // items now (File / View); their buttons are never shown.
+	        if (hRecordBtn)
+	            ShowWindow(hRecordBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
+	        if (hStabilityMapBtn)
+	            ShowWindow(hStabilityMapBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
+	        if (hPoseMapBtn)
+	            ShowWindow(hPoseMapBtn, appMode == APP_MODE_SIMULATION ? SW_SHOW : SW_HIDE);
+	        if (appMode != APP_MODE_SIMULATION)
+	        {
+	            recordStop(hWnd, "Simulation was left");
+	            stabilityMapClear(hWnd);   // the environment may change outside Simulation
+	            poseMapClear(hWnd);
+	            compareLeave(hWnd);
+	        }
 
 	        // Probe 2 toggle -- same show/hide-on-mode-switch treatment as
 	        // Slow Motion above. Leaving Simulation also resets it back to
@@ -11723,7 +13858,7 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	    return 0;
 	}
     case WM_ERASEBKGND: return 1;
-    case WM_DESTROY: KillTimer(hWnd, UI_HOTZONE_TIMER_ID); KillTimer(hWnd, AUTO_GRAVITY_TIMER_ID); KillTimer(hWnd, ROCKY_KNEE_HOLD_TIMER_ID); KillTimer(hWnd, SEMNI_JOINT_HOLD_TIMER_ID); PostQuitMessage(0); return 0;
+    case WM_DESTROY: recordStop(NULL, "app closed"); KillTimer(hWnd, UI_HOTZONE_TIMER_ID); KillTimer(hWnd, AUTO_GRAVITY_TIMER_ID); KillTimer(hWnd, ROCKY_KNEE_HOLD_TIMER_ID); KillTimer(hWnd, SEMNI_JOINT_HOLD_TIMER_ID); PostQuitMessage(0); return 0;
     }
     return DefWindowProc(hWnd, msg, wParam, lParam);
 }

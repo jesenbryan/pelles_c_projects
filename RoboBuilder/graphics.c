@@ -93,6 +93,7 @@ static int g_activeRobotKind = 0;
 // last known viewport size, cached so a zoom change can reapply the
 // projection without waiting for the next WM_SIZE
 static int g_lastW = 800;
+static int g_viewportX = 0, g_viewportY = 0;   // Compare Robots draws three panels side by side (canvas.c)
 static int g_lastH = 600;
 
 HDC graphicsGetHDC(void)
@@ -115,7 +116,7 @@ static void applyProjection(void)
 {
     if (g_lastH == 0) g_lastH = 1;
 
-    glViewport(0, 0, g_lastW, g_lastH);
+    glViewport(g_viewportX, g_viewportY, g_lastW, g_lastH);
 
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
@@ -165,6 +166,14 @@ void setupOpenGL(HWND hwnd)
     // actually blend with what's underneath instead of being fully opaque
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+// Lower-left corner of the drawing area in pixels (0,0 = whole window). Only
+// the Compare Robots panels (canvas.c compareRenderFrame) set it, for one frame.
+void graphicsSetViewportOrigin(int x, int y)
+{
+    g_viewportX = x;
+    g_viewportY = y;
 }
 
 void graphicsOnResize(int w, int h)

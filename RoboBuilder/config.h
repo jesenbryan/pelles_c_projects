@@ -1301,3 +1301,88 @@
 #define STROKE_SMOOTH_PASSES        4
 #define STROKE_SMOOTH_CORNER_DEG    60.0f
 #define STROKE_SMOOTH_CORNER_SPAN   2
+
+// Live Plots (canvas.c plotDraw, Simulation "Live Plots" button): panel
+// size in screen pixels and how many seconds of simulated time it shows.
+#define PLOT_PANEL_W_PX   470     // full size (big window)
+#define PLOT_PANEL_H_PX   330
+#define PLOT_PANEL_W_FRAC 0.27f     // otherwise this share of the window...
+#define PLOT_PANEL_H_FRAC 0.33f
+#define PLOT_PANEL_MIN_W_PX 200     // ...but not smaller than this
+#define PLOT_PANEL_MIN_H_PX 140
+
+// Simulation tools' overlays and buttons scale with the window (canvas.c
+// uiScale): 1.0 from UI_SCALE_REF_W x UI_SCALE_REF_H up, never below
+// UI_SCALE_MIN; below UI_SMALL_FONT_BELOW a 12 px font is used.
+#define UI_SCALE_REF_W      1600.0f
+#define UI_SCALE_REF_H      900.0f
+#define UI_SCALE_MIN        0.4f
+#define UI_SMALL_FONT_BELOW 0.75f
+#define PLOT_WINDOW_S     10.0f
+#define PLOT_LABEL_W_PX   52    // room for the scale numbers left of each chart
+
+// Record (canvas.c record*, Simulation "Record" button): at most one frame
+// every RECORD_FRAME_MS (50 = 20 frames/s), the GIF scaled down to at most
+// RECORD_GIF_MAX_W pixels wide, recording stops by itself after RECORD_MAX_S.
+#define RECORD_FRAME_MS   50
+#define RECORD_GIF_MAX_W  960
+#define RECORD_MAX_S      300
+
+// Stability Map and Compare Robots (canvas.c simJob*): headless runs of the
+// normal simulation (gravity + settle) from the robot's Simulation start pose.
+//   STABILITY_MAP_SAMPLES   drops, evenly spread over the environment's width
+//   STABILITY_TOPPLE_DEG    a run "topples" when the body ends up turned more than this
+//   SIM_JOB_LOWER_STEP      robot units per step while lowering the robot onto the ground
+//   SIM_JOB_DROP_GAP        gap left under the robot before it is dropped (robot units)
+//   SIM_JOB_START_ABOVE / _FALL_BELOW  robot units above / below the environment
+//   SIM_JOB_REST_STEPS      at rest (settle converged) this many steps in a row = done;
+//                           more than the swing watch (SIMULATION_PASSIVE_SWING_WATCH_MS)
+//   SIM_JOB_MAX_STEPS       time limit per run, in 15 ms simulation steps
+//   SIM_JOB_SLICE_MS / _TIMER_MS  work per timer tick, and how often it ticks
+//   SIM_COMPARE_VIEW_LIFT   panel camera centre above the ground (robot units)
+#define STABILITY_MAP_SAMPLES     24
+#define STABILITY_MAP_MAX_SAMPLES 64
+#define STABILITY_TOPPLE_DEG      30.0f
+#define STABILITY_MAP_DOT_PX      8.0f
+#define SIM_JOB_LOWER_STEP        0.04f
+#define SIM_JOB_DROP_GAP          0.01f
+#define SIM_JOB_START_ABOVE       4.0f
+#define SIM_JOB_FALL_BELOW        4.0f
+#define SIM_JOB_REST_STEPS        30
+#define SIM_JOB_MAX_STEPS         1600
+#define SIM_JOB_SLICE_MS          30.0
+#define SIM_JOB_TIMER_MS          10
+#define SIM_COMPARE_VIEW_LIFT     1.0f
+#define SIM_COMPARE_VIEW_HALF_WIDTH 2.5f   // panel shows this many robot units left and right of the drop point
+
+// Resting Pose Map (canvas.c poseMap*, Rocky only): which resting posture
+// each knee angle leads to. Nothing is dropped: Rocky is set down on the
+// ground below where he is now (lowest point just touching, no speed), the
+// knee motor holds the angle, and only toppling (Probe 1) moves him.
+//   POSE_MAP_STEP_DEG       knee angles -180, -180+step, ... below +180 (row 1)
+//   POSE_SWEEP_STEP_DEG     slow sweep (row 2): the motor turns the knee this much,
+//                           then waits until he rests (POSE_SWEEP_REST_STEPS in a
+//                           row) or POSE_SWEEP_MAX_STEPS have passed
+//   POSE_SIT_MAX_DEG / POSE_SIDE_MAX_DEG  posture rules, torso tilt from upright
+//                           (torso "up" = from the knee to the torso's centre)
+#define POSE_MAP_STEP_DEG       15
+#define POSE_MAP_SAMPLES        (360 / POSE_MAP_STEP_DEG)
+#define POSE_SWEEP_STEP_DEG     5
+#define POSE_SWEEP_CELLS        (360 / POSE_SWEEP_STEP_DEG + 1)
+#define POSE_SWEEP_REST_STEPS   10
+#define POSE_SWEEP_MAX_STEPS    400
+#define POSE_SIT_MAX_DEG        60.0f
+#define POSE_SIDE_MAX_DEG       120.0f
+
+// Sensorimotor manifold (part of the Resting Pose Map, Rocky): for every knee
+// angle (MANI_KNEE_STEP_DEG apart) Rocky is set down MANI_STARTS times, each
+// time with the body turned a different way (360/MANI_STARTS deg apart), knee
+// held by the motor, and settles. Every distinct resting body angle is a
+// stable pose; drawn over the knee angle they form the manifold's curves.
+//   MANI_SAME_DEG  two rests closer than this (body angle) are the same pose
+//   MANI_LINK_DEG  neighbouring knee angles' poses closer than this are joined
+#define MANI_KNEE_STEP_DEG      10
+#define MANI_KNEES              (360 / MANI_KNEE_STEP_DEG)
+#define MANI_STARTS             12
+#define MANI_SAME_DEG           6.0f
+#define MANI_LINK_DEG           20.0f

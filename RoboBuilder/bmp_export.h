@@ -29,3 +29,15 @@ typedef struct {
 #pragma pack(pop)
 
 int bmp_to_csv(const char *bmpPath, const char *csvPath);
+
+// ---- Recording (Simulation "Record" button, canvas.c record*) ----
+// Animated GIF, written frame by frame. Frames are top-down RGB, 3 bytes per
+// pixel, all of the size given to gifOpen. Only the part that changed since
+// the last frame is stored, and identical frames are merged.
+typedef struct GifWriter GifWriter;
+GifWriter* gifOpen(const char* path, int width, int height);
+int  gifAddFrame(GifWriter* g, const unsigned char* rgb, unsigned int timeMs);
+int  gifClose(GifWriter* g, unsigned int endTimeMs);   // writes the last frame; returns frames written
+
+// One PNG (top-down RGB, 3 bytes per pixel), losslessly compressed.
+int pngWriteRGB(const char* path, const unsigned char* rgb, int width, int height);
