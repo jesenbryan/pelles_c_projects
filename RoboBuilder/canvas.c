@@ -10498,9 +10498,9 @@ static void plotPanelRect(float* px, float* py, float* pw, float* ph)
 
 // Panel in the top-right corner, screen pixels. Called near the end of
 // the frame, so it is drawn over the scene.
-static void plotDraw(void)
+// dropDot >= 0: the panel shows that Stability Map drop (see plotDraw).
+static void plotDrawBody(int dropDot)
 {
-    if (!livePlotsEnabled || appMode != APP_MODE_SIMULATION) return;
 
     int W = glWindowWidth, H = glWindowHeight;
     // Size follows the window: PLOT_PANEL_W_FRAC/H_FRAC of it, between the
@@ -10526,7 +10526,7 @@ static void plotDraw(void)
     // The chart stretches over everything recorded until PLOT_WINDOW_S is
     // reached, then scrolls.
     float t1 = (float)plotTimeS;
-    if (t1 < 1.0f) t1 = 1.0f;
+    if (t1 < (dropDot >= 0 ? 0.05f : 1.0f)) t1 = (dropDot >= 0 ? 0.05f : 1.0f);   // a drop fills the width
     float t0 = t1 - PLOT_WINDOW_S;
     if (t0 < 0.0f) t0 = 0.0f;
 
@@ -10540,7 +10540,13 @@ static void plotDraw(void)
     float lineH = (float)uiLineH(), labelW = compact ? 38.0f : (float)PLOT_LABEL_W_PX;
     char s[96];
     glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
-    snprintf(s, sizeof(s), compact ? "LIVE PLOTS  t %.2f ... %.2f s" : "LIVE PLOTS    simulated time %.2f ... %.2f s", t0, t1);
+    if (dropDot >= 0)
+    {
+        if (compact) snprintf(s, sizeof(s), "DROP %d  t %.2f ... %.2f s", dropDot + 1, t0, t1);
+        else snprintf(s, sizeof(s), "DROP %d OF %d    simulated time %.2f ... %.2f s", dropDot + 1, stabMap.count, t0, t1);
+    }
+    else
+        snprintf(s, sizeof(s), compact ? "LIVE PLOTS  t %.2f ... %.2f s" : "LIVE PLOTS    simulated time %.2f ... %.2f s", t0, t1);
     plotText((int)(px + m), (int)(top - lineH), s);
 
     // joint angles
@@ -10570,6 +10576,72 @@ static void plotDraw(void)
         glColor4f(0.45f, 0.45f, 0.45f, 1.0f);
         plotText((int)(cx0 + 8), (int)(ay + angH * 0.5f) + 6, compact ? "waiting for Shift+G" : "waiting for Auto Gravity (Shift+G)");
     }
+}
+
+// Stability Map: while a dot is hovered, Live Plots shows that drop's own
+// curves (body, knee, centre of mass height), worked out once from its
+// stored replay frames and drawn up to where the replay currently is.
+static PlotSample dropPlot[STABILITY_REPLAY_MAX_FRAMES];
+static int dropPlotDot = -1, dropPlotN = 0;
+static const RobotScene* dropPlotSrc = NULL;
+static PlotSample livePlotSaved[PLOT_MAX_SAMPLES];
+
+static void dropPlotBuild(int i)
+{
+    // plotSample is run over the frames, with the live plot state put aside
+    int sFirst = plotFirst, sCount = plotCount, sKind = plotKind;
+    double sTime = plotTimeS;
+    float sRaw[PLOT_SERIES], sVal[PLOT_SERIES];
+    memcpy(sRaw, plotLastRaw, sizeof(sRaw));
+    memcpy(sVal, plotValue, sizeof(sVal));
+    memcpy(livePlotSaved, plotBuf, sizeof(plotBuf));
+    RobotScene live = app.robotScene;
+
+    int n = stabMap.frameCount[i];
+    if (n > STABILITY_REPLAY_MAX_FRAMES) n = STABILITY_REPLAY_MAX_FRAMES;
+    float stepMs = (float)stabMap.frameStride[i] * SIMULATION_AUTO_GRAVITY_STEP_MS;
+    plotFirst = 0; plotCount = 0; plotTimeS = 0.0;
+    plotKind = (int)stabMap.frames[i][0].activeKind;
+    for (int k = 0; k < n; k++)
+    {
+        app.robotScene = stabMap.frames[i][k];
+        plotSample(k == 0 ? 0.0f : stepMs);
+    }
+    memcpy(dropPlot, plotBuf, sizeof(PlotSample) * (size_t)n);
+
+    app.robotScene = live;
+    memcpy(plotBuf, livePlotSaved, sizeof(plotBuf));
+    plotFirst = sFirst; plotCount = sCount; plotKind = sKind; plotTimeS = sTime;
+    memcpy(plotLastRaw, sRaw, sizeof(sRaw));
+    memcpy(plotValue, sVal, sizeof(sVal));
+    dropPlotDot = i;
+    dropPlotN = n;
+    dropPlotSrc = stabMap.frames[i];
+}
+
+static void plotDraw(void)
+{
+    if (!livePlotsEnabled || appMode != APP_MODE_SIMULATION) return;
+    int d = stabilityMapShownDot();
+    if (d < 0 || stabMap.frameCount[d] < 2 || !stabMap.frames[d]) { plotDrawBody(-1); return; }
+
+    if (d != dropPlotDot || stabMap.frames[d] != dropPlotSrc) dropPlotBuild(d);
+    int shown = dropPlotN;
+    if (d == stabMap.playDot)
+    {
+        float f = (float)(GetTickCount() - stabMap.playTick) / stabilityReplayMs(d);
+        if (f < 1.0f) shown = 1 + (int)(f * (float)(dropPlotN - 1));
+    }
+    // swap the drop's samples in for this one draw, then the live ones back
+    int sFirst = plotFirst, sCount = plotCount;
+    double sTime = plotTimeS;
+    memcpy(livePlotSaved, plotBuf, sizeof(plotBuf));
+    memcpy(plotBuf, dropPlot, sizeof(PlotSample) * (size_t)shown);
+    plotFirst = 0; plotCount = shown;
+    plotTimeS = dropPlot[dropPlotN - 1].t;      // fixed axis: the whole drop
+    plotDrawBody(d);
+    memcpy(plotBuf, livePlotSaved, sizeof(plotBuf));
+    plotFirst = sFirst; plotCount = sCount; plotTimeS = sTime;
 }
 
 // Re-lays out the Simulation button column for the current window size
