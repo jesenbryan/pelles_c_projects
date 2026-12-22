@@ -236,6 +236,7 @@ LRESULT CALLBACK WndProcShared(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         break;
 
     case WM_DESTROY:
+        platformSaveWindowPlacement(hwnd);   // next start opens here again (same monitor, maximized or not)
         return WndProcGL(hwnd, msg, wParam, lParam);
 
     default:

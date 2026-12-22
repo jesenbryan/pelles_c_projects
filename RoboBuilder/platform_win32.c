@@ -91,6 +91,49 @@ HWND platformCreateMainWindow(HINSTANCE hInst, int nShowCmd, WNDPROC wndProc, HM
         hInst, NULL
     );
 
-    ShowWindow(hwnd, nShowCmd);
+    if (!platformRestoreWindowPlacement(hwnd))
+        ShowWindow(hwnd, nShowCmd);
     return hwnd;
+}
+
+// ---- Remember the window's place and state between runs ----
+// Autosave\Window.txt (relative, next to the other autosave files of the
+// folder the app runs in): "showCmd left top right bottom" of the normal
+// (restored) rectangle, as GetWindowPlacement gives it. On start the
+// window goes back there, maximized again if it was maximized -- unless
+// that rectangle is on no connected monitor (e.g. the second screen is
+// missing), then the default position is used.
+#define WINDOW_PLACEMENT_PATH "Autosave\\Window.txt"
+
+void platformSaveWindowPlacement(HWND hwnd)
+{
+    WINDOWPLACEMENT wp = { sizeof(wp) };
+    if (!GetWindowPlacement(hwnd, &wp)) return;
+    CreateDirectoryA("Autosave", NULL);
+    FILE* f = fopen(WINDOW_PLACEMENT_PATH, "w");
+    if (!f) return;
+    int maximized = (wp.showCmd == SW_SHOWMAXIMIZED)
+                 || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED));
+    fprintf(f, "%d %ld %ld %ld %ld\n", maximized, wp.rcNormalPosition.left, wp.rcNormalPosition.top,
+            wp.rcNormalPosition.right, wp.rcNormalPosition.bottom);
+    fclose(f);
+}
+
+BOOL platformRestoreWindowPlacement(HWND hwnd)
+{
+    FILE* f = fopen(WINDOW_PLACEMENT_PATH, "r");
+    if (!f) return FALSE;
+    int maximized = 0;
+    long l, t, r, b;
+    int n = fscanf(f, "%d %ld %ld %ld %ld", &maximized, &l, &t, &r, &b);
+    fclose(f);
+    if (n != 5 || r - l < 200 || b - t < 150) return FALSE;
+    RECT rc = { l, t, r, b };
+    if (!MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) return FALSE;   // that screen is not connected
+    WINDOWPLACEMENT wp = { sizeof(wp) };
+    GetWindowPlacement(hwnd, &wp);
+    wp.rcNormalPosition = rc;
+    wp.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+    wp.flags = 0;
+    return SetWindowPlacement(hwnd, &wp);
 }
