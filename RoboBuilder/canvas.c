@@ -11130,25 +11130,24 @@ static void loadTestStartFile(HWND hWnd, const char* path)
     SetComparisonModeUI(TRUE);
     centerSimulationViewOnRobot();
 
-    showTestStartToast("START LOADED (Shift+G to run, Reset to repeat)", path);
-    printf("[TestStart] Loaded: %s\n", path);
-
+    // The environment is traced from a raster as big as the window, so
+    // another size can fit the lines a hair differently. Only noted in the
+    // toast and the console (no popup, Jesen 22.12.).
     BOOL sameWindow = (t.windowWidth == glWindowWidth && t.windowHeight == glWindowHeight);
-    int savedW = t.windowWidth, savedH = t.windowHeight;
+    if (sameWindow)
+        showTestStartToast("START LOADED (Shift+G to run, Reset to repeat)", path);
+    else
+    {
+        char prefix[200];
+        snprintf(prefix, sizeof(prefix), "START LOADED (saved at %dx%d, now %dx%d: can differ slightly)",
+                 t.windowWidth, t.windowHeight, glWindowWidth, glWindowHeight);
+        showTestStartToast(prefix, path);
+        printf("[TestStart] saved with a %dx%d window, now %dx%d: the environment can be traced slightly differently\n",
+               t.windowWidth, t.windowHeight, glWindowWidth, glWindowHeight);
+    }
+    printf("[TestStart] Loaded: %s\n", path);
     freeTestStart(&t);
     InvalidateRect(hWnd, NULL, FALSE);
-
-    // The environment is traced from a raster as big as the window, so
-    // another size can fit the lines a hair differently.
-    if (!sameWindow)
-    {
-        wchar_t msg[300];
-        wsprintf(msg, L"This start was saved with a window of %d x %d, now it is %d x %d.\n\n"
-                      L"The environment can be traced slightly differently at another size. "
-                      L"For an identical run, use the same window size and load the start again.",
-                 savedW, savedH, glWindowWidth, glWindowHeight);
-        MessageBoxW(hWnd, msg, L"Load Start", MB_OK | MB_ICONINFORMATION);
-    }
 }
 
 static void loadTestStartIntoSimulation(HWND hWnd)
