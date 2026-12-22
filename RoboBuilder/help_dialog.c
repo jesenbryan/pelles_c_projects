@@ -45,7 +45,7 @@ static const HelpRow kHelpRows[] = {
     { NULL,                              L"View > Smooth Motion", L"Draw the motion smoothly (on/off)" },
     { NULL,                              L"View > Live Plots",   L"Joint angles and centre of mass height over time" },
     { NULL,                              L"Record button",       L"Record the view as a GIF into Recordings\\ (View: PNG frames)" },
-    { NULL,                              L"Stability Map button", L"Drop the robot along the environment: green stands, red topples; hover a dot to see where that drop ended, click to keep it" },
+    { NULL,                              L"Stability Map button", L"Drop the robot along the environment: green stands, red topples; hover a dot to see where that drop ended" },
     { NULL,                              L"View > Compare Robots", L"Rocky, Semni and Stilo dropped at the same spot, side by side" },
     { NULL,                              L"Resting Pose Map button", L"Rocky: which knee angle ends in which resting posture, plus the manifold of all stable body angles (hover a cell or dot)" },
     { NULL,                              L"Reset button",        L"Put the robot back to the start of this test" },

@@ -9648,29 +9648,11 @@ static void stabilityMapUpdateHover(void)
     stabMap.hover = stabilityMapDotAt(pt.x, pt.y);
 }
 
-// Click on a Stability Map dot: pins (or unpins) its preview.
-// TRUE if the click hit a dot.
-static BOOL stabilityMapClick(HWND hWnd, int x, int yDown)
-{
-    if (!stabMap.shown || simJobActive() || appMode != APP_MODE_SIMULATION) return FALSE;
-    int hit = stabilityMapDotAt(x, yDown);
-    if (hit < 0)
-    {
-        if (stabMap.selected < 0) return FALSE;
-        stabMap.selected = -1;            // a click elsewhere hides the preview (and does nothing else)
-        InvalidateRect(hWnd, NULL, FALSE);
-        return TRUE;
-    }
-    stabMap.selected = (stabMap.selected == hit) ? -1 : hit;
-    InvalidateRect(hWnd, NULL, FALSE);
-    return TRUE;
-}
-
-// The dot whose preview is shown: hovered, else pinned; -1 = none.
+// The dot whose preview is shown: the one under the mouse; -1 = none.
 static int stabilityMapShownDot(void)
 {
     if (!stabMap.shown || simJobActive()) return -1;
-    int i = stabMap.hover >= 0 ? stabMap.hover : stabMap.selected;
+    int i = stabMap.hover;
     return (i >= 0 && i < stabMap.done) ? i : -1;
 }
 
@@ -9787,7 +9769,7 @@ static void simJobDrawHud(void)
     plotText(x, y, s);
     glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
     if (simJob.kind != SIM_JOB_MAP)
-        plotText(x, y - lh, uiSmall() ? "Hover a dot: where Rocky ends up." : "Hover a dot to see where the robot ends up from that drop; click it to keep it shown (click again or elsewhere to hide).");
+        plotText(x, y - lh, uiSmall() ? "Hover a dot: where Rocky ends up." : "Hover a dot to see where the robot ends up from that drop.");
 
     // Legend, bottom left: a coloured dot and what it means
     {
@@ -11149,9 +11131,6 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (compare.showing && msg != WM_SIZE) compareLeave(hWnd);
         if (msg != WM_SIZE) return 0;
     }
-    // Stability Map: a click on a dot shows where that drop ended
-    if (msg == WM_LBUTTONDOWN && stabilityMapClick(hWnd, (short)LOWORD(lParam), (short)HIWORD(lParam)))
-        return 0;
 
     switch(msg)
     {
