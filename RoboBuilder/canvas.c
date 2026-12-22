@@ -8668,8 +8668,18 @@ static struct
     float dotSx[STABILITY_MAP_MAX_SAMPLES], dotSy[STABILITY_MAP_MAX_SAMPLES], dotR;   // last drawn dots, screen px (y up)
     int selected;                                 // clicked (pinned) dot, -1 = none
     int hover;                                    // dot under the mouse, -1 = none
+    // replay: the motion each drop went through (start pose -> rest)
+    RobotScene* frames[STABILITY_MAP_MAX_SAMPLES];
+    int frameCount[STABILITY_MAP_MAX_SAMPLES], frameCap[STABILITY_MAP_MAX_SAMPLES];
+    int frameStride[STABILITY_MAP_MAX_SAMPLES];   // simulation steps per stored frame
+    int stepSinceFrame;                           // recording counter of the running drop
+    int playDot;                                  // dot being replayed, -1 = none
+    DWORD playTick;                               // when its replay started
 } stabMap;
 static HWND hStabilityMapBtn = NULL;
+
+static void stabilityFreeFrames(void);
+static void stabilityAddFrame(int i, BOOL force);
 static HWND hPoseMapBtn = NULL;
 
 // Compare Robots: one recorded run per robot, played back side by side
@@ -8976,6 +8986,13 @@ static BOOL simJobBeginRun(void)
     simJob.restSteps = 0;
     simJob.runActive = TRUE;
     if (simJob.kind == SIM_JOB_COMPARE) compareAddFrame(simJob.index);
+    if (simJob.kind == SIM_JOB_MAP)
+    {
+        stabMap.frameCount[simJob.index] = 0;
+        stabMap.frameStride[simJob.index] = 1;
+        stabMap.stepSinceFrame = 0;
+        stabilityAddFrame(simJob.index, TRUE);            // the set-down pose
+    }
     return TRUE;
 }
 
@@ -8988,6 +9005,7 @@ static void simJobStep(HWND hWnd)
     BOOL landed = autoGravityStepOnce(hWnd, (float)SIMULATION_AUTO_GRAVITY_STEP_MS, accel, maxVel);
     simJob.runSteps++;
     if (simJob.kind == SIM_JOB_COMPARE) compareAddFrame(simJob.index);
+    if (simJob.kind == SIM_JOB_MAP && simJob.restSteps == 0) stabilityAddFrame(simJob.index, FALSE);
 
     BOOL resting = landed && !settleBatchPending && (!settleSupportedKind() || rockySettleConverged);
     simJob.restSteps = resting ? simJob.restSteps + 1 : 0;
@@ -9068,6 +9086,7 @@ static void simJobStep(HWND hWnd)
     if (simJob.kind == SIM_JOB_MAP)
     {
         stabMap.rest[simJob.index] = app.robotScene;
+        stabilityAddFrame(simJob.index, TRUE);            // ends exactly on the rest pose
         // the dot goes where he came to rest: the environment point closest to
         // his centre of mass (e.g. the tip of a line he hangs on), not the
         // ground below the spot he was set down over
@@ -9291,9 +9310,11 @@ static void stabilityMapStart(HWND hWnd)
         simJob.dropRx[i] = (k > 0.0f) ? ex / k : 0.0f;
     }
     if (poseMap.shown) { if (simJob.kind == SIM_JOB_POSE) simJobCancel(hWnd); poseMap.shown = FALSE; poseMapSyncBtn(); }
+    stabilityFreeFrames();
     memset(&stabMap, 0, sizeof(stabMap));
     stabMap.selected = -1;
     stabMap.hover = -1;
+    stabMap.playDot = -1;
     stabMap.count = n;
     stabMap.kind = app.robotScene.activeKind;
     if (!simJobStart(hWnd, SIM_JOB_MAP, n)) { if (hStabilityMapBtn) SendMessage(hStabilityMapBtn, BM_SETCHECK, BST_UNCHECKED, 0); return; }
@@ -9308,6 +9329,8 @@ static void stabilityMapClear(HWND hWnd)
     stabMap.shown = FALSE;
     stabMap.selected = -1;
     stabMap.hover = -1;
+    stabMap.playDot = -1;
+    stabilityFreeFrames();
     if (hStabilityMapBtn) SendMessage(hStabilityMapBtn, BM_SETCHECK, BST_UNCHECKED, 0);
 }
 
@@ -9661,6 +9684,51 @@ static const char* stabilityLegendText(RunOutcome o)
     }
 }
 
+static void stabilityFreeFrames(void)
+{
+    for (int i = 0; i < STABILITY_MAP_MAX_SAMPLES; i++)
+    {
+        free(stabMap.frames[i]);
+        stabMap.frames[i] = NULL;
+        stabMap.frameCount[i] = stabMap.frameCap[i] = 0;
+    }
+}
+
+// Keeps a pose of drop i every frameStride steps; when the buffer is full,
+// every second pose is dropped and the stride doubles (so long runs fit).
+static void stabilityAddFrame(int i, BOOL force)
+{
+    if (!force && ++stabMap.stepSinceFrame < stabMap.frameStride[i]) return;
+    stabMap.stepSinceFrame = 0;
+    if (stabMap.frameCount[i] >= STABILITY_REPLAY_MAX_FRAMES)
+    {
+        int n = 0;
+        for (int k = 0; k < stabMap.frameCount[i]; k += 2) stabMap.frames[i][n++] = stabMap.frames[i][k];
+        stabMap.frameCount[i] = n;
+        stabMap.frameStride[i] *= 2;
+    }
+    if (stabMap.frameCount[i] >= stabMap.frameCap[i])
+    {
+        int nc = stabMap.frameCap[i] ? stabMap.frameCap[i] * 2 : 64;
+        if (nc > STABILITY_REPLAY_MAX_FRAMES) nc = STABILITY_REPLAY_MAX_FRAMES;
+        RobotScene* nf = (RobotScene*)realloc(stabMap.frames[i], sizeof(RobotScene) * (size_t)nc);
+        if (!nf) return;
+        stabMap.frames[i] = nf;
+        stabMap.frameCap[i] = nc;
+    }
+    stabMap.frames[i][stabMap.frameCount[i]++] = app.robotScene;
+}
+
+// Replay length (ms of wall time) for drop i.
+static float stabilityReplayMs(int i)
+{
+    float simMs = (float)(stabMap.frameCount[i] - 1) * stabMap.frameStride[i] * SIMULATION_AUTO_GRAVITY_STEP_MS;
+    float ms = simMs * STABILITY_REPLAY_SLOW;
+    if (ms < STABILITY_REPLAY_MIN_MS) ms = STABILITY_REPLAY_MIN_MS;
+    if (ms > STABILITY_REPLAY_MAX_MS) ms = STABILITY_REPLAY_MAX_MS;
+    return ms;
+}
+
 // Stability Map dot at a client point (y down), or -1.
 static int stabilityMapDotAt(int x, int yDown)
 {
@@ -9684,6 +9752,23 @@ static void stabilityMapUpdateHover(void)
     if (!stabMap.shown || simJobActive() || appMode != APP_MODE_SIMULATION) return;
     POINT pt = mouseClientPoint();
     stabMap.hover = stabilityMapDotAt(pt.x, pt.y);
+    if (stabMap.hover != stabMap.playDot)                // a new dot: play its drop from the start
+    {
+        stabMap.playDot = stabMap.hover;
+        stabMap.playTick = GetTickCount();
+    }
+}
+
+// Click on the hovered dot: replay its drop again. TRUE if a dot was hit.
+static BOOL stabilityMapClick(HWND hWnd, int x, int yDown)
+{
+    if (!stabMap.shown || simJobActive() || appMode != APP_MODE_SIMULATION) return FALSE;
+    int hit = stabilityMapDotAt(x, yDown);
+    if (hit < 0) return FALSE;
+    stabMap.playDot = hit;
+    stabMap.playTick = GetTickCount();
+    InvalidateRect(hWnd, NULL, FALSE);
+    return TRUE;
 }
 
 // The dot whose preview is shown: the one under the mouse; -1 = none.
@@ -9694,10 +9779,17 @@ static int stabilityMapShownDot(void)
     return (i >= 0 && i < stabMap.done) ? i : -1;
 }
 
+// The replayed pose of the hovered dot (start -> rest, then the rest pose).
 static const RobotScene* stabilityMapSelectedScene(void)
 {
     int i = stabilityMapShownDot();
-    return i >= 0 ? &stabMap.rest[i] : NULL;
+    if (i < 0) return NULL;
+    int n = stabMap.frameCount[i];
+    if (n < 2 || i != stabMap.playDot) return &stabMap.rest[i];
+    float f = (float)(GetTickCount() - stabMap.playTick) / stabilityReplayMs(i);
+    if (f >= 1.0f) return &stabMap.rest[i];
+    int k = (int)(f * (float)(n - 1));
+    return &stabMap.frames[i][k];
 }
 
 // Stability Map markers, environment world space, on top of the scene.
@@ -9807,7 +9899,7 @@ static void simJobDrawHud(void)
     plotText(x, y, s);
     glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
     if (simJob.kind != SIM_JOB_MAP)
-        plotText(x, y - lh, uiSmall() ? "Hover a dot: where Rocky ends up." : "Hover a dot to see where the robot ends up from that drop.");
+        plotText(x, y - lh, uiSmall() ? "Hover a dot: replay that drop." : "Hover a dot to replay that drop: start pose -> resting pose (click to replay again).");
 
     // Legend, bottom left: a coloured dot and what it means
     {
@@ -9845,8 +9937,14 @@ static void simJobDrawHud(void)
     {
         int sel = stabilityMapShownDot();
         const RunResult* r = &stabMap.r[sel];
-        snprintf(s, sizeof(s), "Drop %d of %d: %s -- body turned %.1f deg, at rest after %.2f s (drawn on the ground there)",
-                 sel + 1, stabMap.count, runOutcomeText(r->outcome), r->tiltDeg, r->restS);
+        BOOL playing = sel == stabMap.playDot && stabMap.frameCount[sel] >= 2
+                       && (float)(GetTickCount() - stabMap.playTick) < stabilityReplayMs(sel);
+        float simMs = (float)(stabMap.frameCount[sel] - 1) * stabMap.frameStride[sel] * SIMULATION_AUTO_GRAVITY_STEP_MS;
+        snprintf(s, sizeof(s), "Drop %d of %d: %s -- body turned %.1f deg, at rest after %.2f s   %s",
+                 sel + 1, stabMap.count, runOutcomeText(r->outcome), r->tiltDeg, r->restS,
+                 playing ? (simMs * STABILITY_REPLAY_SLOW >= STABILITY_REPLAY_MIN_MS && simMs * STABILITY_REPLAY_SLOW <= STABILITY_REPLAY_MAX_MS
+                            ? "[replaying, 3x slower]" : "[replaying, slowed]")
+                         : "[resting pose -- click the dot to replay]");
         glColor4f(0.10f, 0.10f, 0.45f, 1.0f);
         plotText(x, y - 2 * lh, s);
     }
@@ -11168,6 +11266,9 @@ LRESULT CALLBACK WndProcGL(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (compare.showing && msg != WM_SIZE) compareLeave(hWnd);
         if (msg != WM_SIZE) return 0;
     }
+    // Stability Map: clicking the hovered dot replays its drop again
+    if (msg == WM_LBUTTONDOWN && stabilityMapClick(hWnd, (short)LOWORD(lParam), (short)HIWORD(lParam)))
+        return 0;
 
     switch(msg)
     {

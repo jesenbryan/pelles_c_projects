@@ -1343,6 +1343,15 @@
 #define STABILITY_MAP_SAMPLES     24
 #define STABILITY_MAP_MAX_SAMPLES 64
 #define STABILITY_TOPPLE_DEG      30.0f
+// Stability Map replay (hover a dot): the drop's own motion is replayed
+// from the set-down pose to the rest pose, slowed so that it lasts between
+// STABILITY_REPLAY_MIN_MS and STABILITY_REPLAY_MAX_MS (STABILITY_REPLAY_SLOW
+// times slower than real time where that fits), then the rest pose is held.
+// At most STABILITY_REPLAY_MAX_FRAMES poses are kept per drop.
+#define STABILITY_REPLAY_SLOW        3.0f
+#define STABILITY_REPLAY_MIN_MS      1500.0f
+#define STABILITY_REPLAY_MAX_MS      6000.0f
+#define STABILITY_REPLAY_MAX_FRAMES  400
 #define STABILITY_MAP_DOT_PX      8.0f
 #define SIM_JOB_LOWER_STEP        0.04f
 #define SIM_JOB_DROP_GAP          0.01f
