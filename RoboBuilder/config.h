@@ -1348,9 +1348,9 @@
 // STABILITY_REPLAY_MIN_MS and STABILITY_REPLAY_MAX_MS (STABILITY_REPLAY_SLOW
 // times slower than real time where that fits), then the rest pose is held.
 // At most STABILITY_REPLAY_MAX_FRAMES poses are kept per drop.
-#define STABILITY_REPLAY_SLOW        3.0f
-#define STABILITY_REPLAY_MIN_MS      1500.0f
-#define STABILITY_REPLAY_MAX_MS      6000.0f
+#define STABILITY_REPLAY_SLOW        1.5f
+#define STABILITY_REPLAY_MIN_MS      800.0f
+#define STABILITY_REPLAY_MAX_MS      3000.0f
 #define STABILITY_REPLAY_MAX_FRAMES  400
 #define STABILITY_MAP_DOT_PX      8.0f
 #define SIM_JOB_LOWER_STEP        0.04f

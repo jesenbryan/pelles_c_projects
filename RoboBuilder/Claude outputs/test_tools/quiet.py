@@ -2,7 +2,7 @@
 import sys,re
 d=sys.argv[1]
 p=d+'/platform_win32.c'; s=open(p,encoding='utf-8',newline='').read()
-s=s.replace('AllocConsole();','/* test copy: no console */',1).replace('"CONOUT$"','"console.txt"').replace('"w", stderr','"a", stderr')
+s=s.replace('AllocConsole();','/* test copy: no console */',1).replace('"AllocConsoleWithOptions"','"NoConsoleInTestCopy"').replace('if (!platformRestoreWindowPlacement(hwnd))','if (1)').replace('"CONOUT$"','"console.txt"').replace('"w", stderr','"a", stderr')
 m=re.search(r'HWND hwnd = CreateWindow\(',s); assert m
 s=s[:m.start()]+'HWND hwnd = CreateWindowEx(WS_EX_NOACTIVATE | WS_EX_APPWINDOW, '+s[m.end():]
 a='ShowWindow(hwnd, nShowCmd);'; assert s.count(a)==1

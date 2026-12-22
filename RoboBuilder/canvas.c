@@ -8674,6 +8674,8 @@ static struct
     int frameStride[STABILITY_MAP_MAX_SAMPLES];   // simulation steps per stored frame
     int stepSinceFrame;                           // recording counter of the running drop
     int playDot;                                  // dot being replayed, -1 = none
+    BOOL showKind[4];                             // legend row clicked on: all resting poses of that colour
+    float legX0, legX1, legY0[4], legY1[4];       // legend rows, screen px (y up); legY1 = 0: row not drawn
     float labelSx, labelSy;                       // waiting robot's top, screen px (y up), for its label
     DWORD playTick;                               // when its replay started
 } stabMap;
@@ -9760,10 +9762,28 @@ static void stabilityMapUpdateHover(void)
     }
 }
 
-// Click on the hovered dot: replay its drop again. TRUE if a dot was hit.
+// Legend row under the mouse (0..3 = stands, topples, teetering, fell off); -1 = none.
+static int stabilityLegendRowAt(int x, int yDown)
+{
+    float mx = (float)x, my = (float)(glWindowHeight - yDown);
+    if (mx < stabMap.legX0 || mx > stabMap.legX1) return -1;
+    for (int k = 0; k < 4; k++)
+        if (stabMap.legY1[k] > 0.0f && my >= stabMap.legY0[k] && my < stabMap.legY1[k]) return k;
+    return -1;
+}
+
+// Click on the hovered dot: replay its drop again. Click on a legend row:
+// show / hide the resting poses of every dot of that colour. TRUE if hit.
 static BOOL stabilityMapClick(HWND hWnd, int x, int yDown)
 {
     if (!stabMap.shown || simJobActive() || appMode != APP_MODE_SIMULATION) return FALSE;
+    int row = stabilityLegendRowAt(x, yDown);
+    if (row >= 0)
+    {
+        stabMap.showKind[row] = !stabMap.showKind[row];
+        InvalidateRect(hWnd, NULL, FALSE);
+        return TRUE;
+    }
     int hit = stabilityMapDotAt(x, yDown);
     if (hit < 0) return FALSE;
     stabMap.playDot = hit;
@@ -9933,12 +9953,22 @@ static void simJobDrawHud(void)
         glColor4f(1.0f, 1.0f, 1.0f, 0.85f);
         plotRect(lx - 4.0f, 84.0f - 6.0f, lx + boxW, ly + (float)lh + 6.0f + 4.0f);
         glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
-        plotText((int)lx, (int)(ly + lh + 2), "Stability Map legend");
+        plotText((int)lx, (int)(ly + lh + 2), uiSmall() ? "Legend (click: show resting poses)" : "Stability Map legend  (click a colour: show all its resting poses)");
+        stabMap.legX0 = lx - 4.0f;
+        stabMap.legX1 = lx + boxW;
+        for (int k = 0; k < 4; k++) stabMap.legY0[k] = stabMap.legY1[k] = 0.0f;
         for (int k = 0; k < 4; k++)
         {
             if (k >= 2 && stabilityCount(kinds[k]) == 0) continue;
             float cr, cg, cb;
             stabilityOutcomeColor(kinds[k], &cr, &cg, &cb);
+            stabMap.legY0[k] = ly - 4.0f;
+            stabMap.legY1[k] = ly + (float)lh - 4.0f;
+            if (stabMap.showKind[k])          // switched on: the row is shaded in its colour
+            {
+                glColor4f(cr, cg, cb, 0.22f);
+                plotRect(stabMap.legX0 + 2.0f, stabMap.legY0[k], stabMap.legX1 - 2.0f, stabMap.legY1[k]);
+            }
             float cx = lx + dotR + 1.0f, cy = ly + 0.45f * (float)(lh - 6);
             glColor4f(cr, cg, cb, 1.0f);
             glBegin(GL_TRIANGLE_FAN);
@@ -9963,7 +9993,7 @@ static void simJobDrawHud(void)
         snprintf(s, sizeof(s), "Drop %d of %d: %s -- body turned %.1f deg, at rest after %.2f s   %s",
                  sel + 1, stabMap.count, runOutcomeText(r->outcome), r->tiltDeg, r->restS,
                  playing ? (simMs * STABILITY_REPLAY_SLOW >= STABILITY_REPLAY_MIN_MS && simMs * STABILITY_REPLAY_SLOW <= STABILITY_REPLAY_MAX_MS
-                            ? "[replaying, 3x slower]" : "[replaying, slowed]")
+                            ? "[replaying, 1.5x slower]" : "[replaying]")
                          : "[resting pose -- click the dot to replay]");
         glColor4f(0.10f, 0.10f, 0.45f, 1.0f);
         plotText(x, y - 2 * lh, s);
@@ -10561,6 +10591,7 @@ static void layoutSimButtons(void)
     }
 }
 
+static const RobotScene* frameGhost = NULL;   // this frame's previewed pose, for the contact dots
 void renderCombinedFrame(void)
 {
     if (compare.showing && appMode == APP_MODE_SIMULATION)
@@ -10656,9 +10687,25 @@ static void renderCombinedFrameBody(BOOL finishFrame)
             if (!poseGhost) poseGhost = stabilityMapSelectedScene();
         }
         // Stability Map: the waiting robot is drawn blue (only its pose is used)
-        BOOL mapPose = simulationActive && stabMap.shown && !simJobActive() && !compare.showing;
+        // (from the click on Stability Map on, also while the drops are still being run)
+        BOOL mapPose = simulationActive && stabMap.shown && (!simJobActive() || simJob.kind == SIM_JOB_MAP) && !compare.showing;
         if (mapPose) { robotTintOn = 1; robotTint[0] = 0.15f; robotTint[1] = 0.40f; robotTint[2] = 0.95f; robotHideMassCenterLine = 1; }
         renderRobotScene(&app, poseGhost ? 0.85f : robotDimAmount, massCenterDropStopY);
+        if (mapPose && !simJobActive())
+        {
+            // legend rows switched on: every resting pose of that colour
+            RunOutcome kinds[4] = { RUN_STANDS, RUN_TOPPLES, RUN_NO_REST, RUN_FELL_OFF };
+            RobotScene live = app.robotScene;
+            for (int i = 0; i < stabMap.done && i < stabMap.count; i++)
+                for (int k = 0; k < 4; k++)
+                    if (stabMap.showKind[k] && stabMap.r[i].outcome == kinds[k] && i != stabilityMapShownDot())
+                    {
+                        app.robotScene = stabMap.rest[i];
+                        stabilityOutcomeColor(kinds[k], &robotTint[0], &robotTint[1], &robotTint[2]);
+                        renderRobotScene(&app, 0.15f, 0.0f);
+                    }
+            app.robotScene = live;
+        }
         if (poseGhost)
         {
             RobotScene live = app.robotScene;
@@ -10668,6 +10715,7 @@ static void renderCombinedFrameBody(BOOL finishFrame)
             renderRobotScene(&app, 0.0f, simFindGroundBelowRobotPoint(gc));
             app.robotScene = live;
         }
+        frameGhost = poseGhost;
         robotTintOn = 0;
         robotHideMassCenterLine = 0;
         perfRobotMs = perfNowMs() - perfT0;
@@ -10717,7 +10765,16 @@ static void renderCombinedFrameBody(BOOL finishFrame)
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         double perfT1 = perfNowMs();
-        drawSimulationLiveContactDots();
+        if (frameGhost)   // a previewed pose (map dot / pose cell): its contact points
+        {
+            RobotScene live = app.robotScene;
+            app.robotScene = *frameGhost;
+            drawSimulationLiveContactDots();
+            app.robotScene = live;
+        }
+        else
+            drawSimulationLiveContactDots();
+        frameGhost = NULL;
         perfDotsMs = perfNowMs() - perfT1;
     }
 
