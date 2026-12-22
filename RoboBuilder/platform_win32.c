@@ -6,12 +6,27 @@
 #include <stdio.h>
 #include <commctrl.h>
 
+// AllocConsoleWithOptions (Windows 11 24H2+, kernel32) creates the console
+// window already minimized, so it never flashes up on the main monitor first.
+typedef struct { int mode; BOOL useShowWindow; WORD showWindow; } RbAllocConsoleOptions;
+typedef HRESULT (WINAPI *RbAllocConsoleWithOptionsFn)(RbAllocConsoleOptions*, int*);
+
 void platformInitConsole(void)
 {
-    AllocConsole();
     // Start the console window minimized (it keeps the log; click it in the
     // taskbar to see it). SW_SHOWMINNOACTIVE: no focus taken from the app.
+    BOOL created = FALSE;
+    RbAllocConsoleWithOptionsFn allocWithOptions = (RbAllocConsoleWithOptionsFn)
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "AllocConsoleWithOptions");
+    if (allocWithOptions)
     {
+        RbAllocConsoleOptions o = { 1 /* ALLOC_CONSOLE_MODE_NEW_WINDOW */, TRUE, SW_SHOWMINNOACTIVE };
+        int result = 0;
+        created = SUCCEEDED(allocWithOptions(&o, &result)) && GetConsoleWindow() != NULL;
+    }
+    if (!created)
+    {
+        AllocConsole();                       // older Windows: shown, then minimized at once
         HWND con = GetConsoleWindow();
         if (con) ShowWindow(con, SW_SHOWMINNOACTIVE);
     }
