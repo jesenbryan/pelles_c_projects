@@ -9919,14 +9919,6 @@ static void simJobDrawHud(void)
     plotText(x, y, s);
     glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
     if (simJob.kind != SIM_JOB_MAP)
-    {
-        const char* lab = uiSmall() ? "start pose (only the pose is used)" : "Start pose (only the pose is used, not where he stands)";
-        glColor4f(0.15f, 0.40f, 0.95f, 1.0f);
-        if (simJob.kind != SIM_JOB_MAP && stabMap.hover < 0)   // hidden while a drop is replayed
-            plotText((int)(stabMap.labelSx - strlen(lab) * (uiSmall() ? 2.6f : 3.4f)), (int)(stabMap.labelSy + (uiSmall() ? 18 : 26)), lab);
-        glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
-    }
-    if (simJob.kind != SIM_JOB_MAP)
         plotText(x, y - lh, uiSmall() ? "Hover a dot: replay that drop." : "Hover a dot to replay that drop: start pose -> resting pose (click to replay again).");
 
     // Legend, bottom left: a coloured dot and what it means
