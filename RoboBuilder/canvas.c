@@ -1386,6 +1386,31 @@ static BOOL edgeCollidesWithAnyEnvironmentStroke(float ax, float ay, float bx, f
 // was added to collision but the old bottom_y print was never updated to
 // include it, making logs look like there was a mystery gap that was
 // really just this print lagging behind the actual math.
+// Closest point on the traced environment to (ecx, ecy), environment world
+// units. FALSE when there is no environment.
+static BOOL nearestEnvPoint(float ecx, float ecy, float* outX, float* outY)
+{
+    float best = -1.0f;
+    for (int s = 0; s < canvas.segmentResultCount; s++)
+    {
+        int start = segmentStarts[s];
+        int count = segmentCounts[s];
+        for (int i = 0; i < count - 1; i++)
+        {
+            float ax = segmentPointsWorld[(start + i) * 2], ay = segmentPointsWorld[(start + i) * 2 + 1];
+            float bx = segmentPointsWorld[(start + i + 1) * 2], by = segmentPointsWorld[(start + i + 1) * 2 + 1];
+            float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+            float t = l2 > 0.0f ? ((ecx - ax) * dx + (ecy - ay) * dy) / l2 : 0.0f;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float qx = ax + t * dx, qy = ay + t * dy;
+            float d = (qx - ecx) * (qx - ecx) + (qy - ecy) * (qy - ecy);
+            if (best < 0.0f || d < best) { best = d; *outX = qx; *outY = qy; }
+        }
+    }
+    return best >= 0.0f;
+}
+
 static float nearestEnvDistance(float ecx, float ecy)
 {
     float best = -1.0f;
@@ -9040,7 +9065,20 @@ static void simJobStep(HWND hWnd)
     else if (simJob.restSteps < SIM_JOB_REST_STEPS)    r->outcome = RUN_NO_REST;
     else if (fabsf(r->tiltDeg) > STABILITY_TOPPLE_DEG) r->outcome = RUN_TOPPLES;
     else                                               r->outcome = RUN_STANDS;
-    if (simJob.kind == SIM_JOB_MAP) stabMap.rest[simJob.index] = app.robotScene;
+    if (simJob.kind == SIM_JOB_MAP)
+    {
+        stabMap.rest[simJob.index] = app.robotScene;
+        // the dot goes where he came to rest: the environment point closest to
+        // his centre of mass (e.g. the tip of a line he hangs on), not the
+        // ground below the spot he was set down over
+        if (!fell)
+        {
+            PointF com = computeSimulationMassCenterWorld(&app);
+            float ex, ey, px, py;
+            robotPointToEnvWorld(com.x, com.y, &ex, &ey);
+            if (nearestEnvPoint(ex, ey, &px, &py)) { r->markEx = px; r->markEy = py; }
+        }
+    }
     simJob.runActive = FALSE;
 }
 
