@@ -230,6 +230,9 @@ void renderAppForSave(AppState* app);
 // drawSimulationMassCenterDropLine's own comment. Ignored outside
 // Simulation mode, where that line isn't drawn at all.
 void renderRobotScene(AppState* app, float dimAmount, float massCenterDropStopY);
+extern int robotTintOn;                 // 1: plain robot lines in robotTint (Stability Map)
+extern float robotTint[3];
+extern int robotHideMassCenterLine;     // 1: no centre-of-mass drop line
 
 // Dispatches to whichever robot kind is currently active to find where
 // ITS mass center currently is (computeSemniMassCenterWorld/

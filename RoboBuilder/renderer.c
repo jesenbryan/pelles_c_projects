@@ -46,6 +46,13 @@ static void drawRockyMassCenterMarker(PointF p, int active, float radius, float 
 // body still does. draggingWhole still wins over everything -- an active
 // whole-robot drag should never be second-guessed by a stale per-part
 // hover highlight.
+// Optional colour for the robot's plain (black) lines, set by canvas.c
+// around a renderRobotScene call (Stability Map: blue start pose, result
+// colour at rest). robotTintOn = 0 draws as usual.
+int robotTintOn = 0;
+float robotTint[3] = { 0.0f, 0.0f, 0.0f };
+int robotHideMassCenterLine = 0;
+
 static void setColor(RenderState* rs, int active, float r, float g, float b, float opacity)
 {
     if (rs->draggingWhole)
@@ -54,6 +61,8 @@ static void setColor(RenderState* rs, int active, float r, float g, float b, flo
         glColor4f(r, g, b, opacity);
     else if (rs->hoveringWhole)
         glColor4f(1.0f, 0.82f, 0.0f, opacity);       // Simulation: hovered, not yet grabbed
+    else if (robotTintOn)
+        glColor4f(robotTint[0], robotTint[1], robotTint[2], opacity);
     else
         glColor4f(0.0f, 0.0f, 0.0f, opacity);
 }
@@ -2690,7 +2699,7 @@ void renderRobotScene(AppState* app, float dimAmount, float massCenterDropStopY)
     // order) instead punched a small gap/color-mismatch into the
     // outline wherever the line crossed it, which is exactly what
     // showed up zoomed in.
-    if (appMode == APP_MODE_SIMULATION)
+    if (appMode == APP_MODE_SIMULATION && !robotHideMassCenterLine)
     {
         PointF massCenter = computeSimulationMassCenterWorld(app);
         drawSimulationMassCenterDropLine(massCenter, massCenterDropStopY, opacity);

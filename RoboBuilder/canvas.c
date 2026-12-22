@@ -8674,6 +8674,7 @@ static struct
     int frameStride[STABILITY_MAP_MAX_SAMPLES];   // simulation steps per stored frame
     int stepSinceFrame;                           // recording counter of the running drop
     int playDot;                                  // dot being replayed, -1 = none
+    float labelSx, labelSy;                       // waiting robot's top, screen px (y up), for its label
     DWORD playTick;                               // when its replay started
 } stabMap;
 static HWND hStabilityMapBtn = NULL;
@@ -9779,6 +9780,17 @@ static int stabilityMapShownDot(void)
     return (i >= 0 && i < stabMap.done) ? i : -1;
 }
 
+// Tint for the replayed robot: start-pose blue while moving, then the
+// dot's own colour once the replay has reached the resting pose.
+static void stabilityReplayTint(void)
+{
+    int i = stabilityMapShownDot();
+    BOOL atRest = i < 0 || stabMap.frameCount[i] < 2 || i != stabMap.playDot
+                  || (float)(GetTickCount() - stabMap.playTick) >= stabilityReplayMs(i);
+    if (i >= 0 && atRest) stabilityOutcomeColor(stabMap.r[i].outcome, &robotTint[0], &robotTint[1], &robotTint[2]);
+    else { robotTint[0] = 0.15f; robotTint[1] = 0.40f; robotTint[2] = 0.95f; }
+}
+
 // The replayed pose of the hovered dot (start -> rest, then the rest pose).
 static const RobotScene* stabilityMapSelectedScene(void)
 {
@@ -9811,6 +9823,14 @@ static void stabilityMapDrawWorld(void)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     float px = 2.0f * halfY / (float)glWindowHeight;     // one pixel in environment units
+    {
+        // where the waiting robot is on screen (for the "start pose" label)
+        PointF com = computeSimulationMassCenterWorld(&app);
+        float ex, ey;
+        robotPointToEnvWorld(com.x, com.y, &ex, &ey);
+        stabMap.labelSx = (ex - panX + halfX) / (2.0f * halfX) * (float)glWindowWidth;
+        stabMap.labelSy = (ey - panY + halfY) / (2.0f * halfY) * (float)glWindowHeight;
+    }
     float dotPx = STABILITY_MAP_DOT_PX * uiScale();
     if (dotPx < 4.0f) dotPx = 4.0f;
     float rad = dotPx * px;
@@ -9830,7 +9850,7 @@ static void stabilityMapDrawWorld(void)
             glBegin(GL_TRIANGLE_FAN);
             glVertex2f(cx, cy);
             for (int s = 0; s <= 20; s++)
-                glVertex2f(cx + 1.6f * rad * cosf(s * 6.2831853f / 20), cy + 1.6f * rad * sinf(s * 6.2831853f / 20));
+                glVertex2f(cx + 1.25f * rad * cosf(s * 6.2831853f / 20), cy + 1.25f * rad * sinf(s * 6.2831853f / 20));
             glEnd();
         }
         glColor4f(cr, cg, cb, 0.85f);
@@ -9898,6 +9918,14 @@ static void simJobDrawHud(void)
     glColor4f(0.15f, 0.15f, 0.15f, 1.0f);
     plotText(x, y, s);
     glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+    if (simJob.kind != SIM_JOB_MAP)
+    {
+        const char* lab = uiSmall() ? "start pose (only the pose is used)" : "Start pose (only the pose is used, not where he stands)";
+        glColor4f(0.15f, 0.40f, 0.95f, 1.0f);
+        if (simJob.kind != SIM_JOB_MAP && stabMap.hover < 0)   // hidden while a drop is replayed
+            plotText((int)(stabMap.labelSx - strlen(lab) * (uiSmall() ? 2.6f : 3.4f)), (int)(stabMap.labelSy + (uiSmall() ? 18 : 26)), lab);
+        glColor4f(0.35f, 0.35f, 0.35f, 1.0f);
+    }
     if (simJob.kind != SIM_JOB_MAP)
         plotText(x, y - lh, uiSmall() ? "Hover a dot: replay that drop." : "Hover a dot to replay that drop: start pose -> resting pose (click to replay again).");
 
@@ -10635,15 +10663,21 @@ static void renderCombinedFrameBody(BOOL finishFrame)
             poseGhost = poseMapHoverScene();
             if (!poseGhost) poseGhost = stabilityMapSelectedScene();
         }
+        // Stability Map: the waiting robot is drawn blue (only its pose is used)
+        BOOL mapPose = simulationActive && stabMap.shown && !simJobActive() && !compare.showing;
+        if (mapPose) { robotTintOn = 1; robotTint[0] = 0.15f; robotTint[1] = 0.40f; robotTint[2] = 0.95f; robotHideMassCenterLine = 1; }
         renderRobotScene(&app, poseGhost ? 0.85f : robotDimAmount, massCenterDropStopY);
         if (poseGhost)
         {
             RobotScene live = app.robotScene;
             app.robotScene = *poseGhost;
             PointF gc = computeSimulationMassCenterWorld(&app);
+            if (mapPose) stabilityReplayTint();   // blue while moving, the dot's colour at rest
             renderRobotScene(&app, 0.0f, simFindGroundBelowRobotPoint(gc));
             app.robotScene = live;
         }
+        robotTintOn = 0;
+        robotHideMassCenterLine = 0;
         perfRobotMs = perfNowMs() - perfT0;
 
         // ...ArcSpline on top
